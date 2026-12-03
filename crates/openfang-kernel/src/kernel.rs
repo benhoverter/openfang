@@ -373,11 +373,12 @@ pub struct OpenFangKernel {
     /// A registry rather than a task-local because bridge tool calls run on
     /// another task.
     wake_routes: dashmap::DashMap<AgentId, String>,
-    /// ANAI-307 P0 + ANAI-308: one entry per agent whose woken turn is live
-    /// right now, carrying what a nested `agent_send_async` inherits (chain
-    /// id, lineage). Same lifecycle and reasons as `wake_routes`: set and
-    /// cleared by `WakeTurnScope`, a registry because bridge tool calls run on
-    /// another task. Present for reply-woken turns too.
+    /// ANAI-307 P0 + ANAI-308: one entry per agent whose woken or sync-called
+    /// turn is live right now, carrying what a nested `agent_send_async`
+    /// inherits (chain id, lineage). Same lifecycle and reasons as
+    /// `wake_routes`: set and cleared by `WakeTurnScope` / `SyncCallScope`, a
+    /// registry because bridge tool calls run on another task. Present for
+    /// reply-woken turns too.
     wake_turns: dashmap::DashMap<AgentId, WakeTurnState>,
     /// ANAI-308: sync `agent_send` depth of each agent whose turn is running
     /// because another agent called it synchronously. The runtime's
@@ -1095,9 +1096,17 @@ impl Drop for WakeTurnScope<'_> {
     }
 }
 
-/// Publishes a sync-called turn's depth in `sync_call_depths` for exactly as
-/// long as the callee owns `agent_msg_locks` (same reasoning as
-/// [`WakeTurnScope`]: earlier would leak the depth into another turn).
+/// What a sync-called turn publishes: its depth, and (ANAI-309) the caller's
+/// chain extended by the callee, so an `agent_send_async` from inside the sync
+/// turn continues the real chain instead of re-rooting at the callee.
+struct SyncCall {
+    depth: u32,
+    turn: WakeTurnState,
+}
+
+/// Publishes a sync-called turn's depth in `sync_call_depths` and its chain in
+/// `wake_turns` for exactly as long as the callee owns `agent_msg_locks` (same
+/// reasoning as [`WakeTurnScope`]: earlier would leak them into another turn).
 struct SyncCallScope<'k> {
     kernel: &'k OpenFangKernel,
     agent: AgentId,
@@ -1105,8 +1114,9 @@ struct SyncCallScope<'k> {
 
 impl<'k> SyncCallScope<'k> {
     /// Caller must hold `agent_msg_locks` for `agent`.
-    fn install(kernel: &'k OpenFangKernel, agent: AgentId, depth: u32) -> Self {
-        kernel.sync_call_depths.insert(agent, depth);
+    fn install(kernel: &'k OpenFangKernel, agent: AgentId, call: SyncCall) -> Self {
+        kernel.sync_call_depths.insert(agent, call.depth);
+        kernel.wake_turns.insert(agent, call.turn);
         Self { kernel, agent }
     }
 }
@@ -1114,8 +1124,13 @@ impl<'k> SyncCallScope<'k> {
 impl Drop for SyncCallScope<'_> {
     fn drop(&mut self) {
         self.kernel.sync_call_depths.remove(&self.agent);
+        self.kernel.wake_turns.remove(&self.agent);
     }
 }
+
+/// Start of the sync `agent_send` depth refusal, shared with the tests so a
+/// reworded message can't make them pass vacuously.
+const SYNC_DEPTH_REFUSAL: &str = "Inter-agent call depth exceeded";
 
 impl OpenFangKernel {
     /// ANAI-308: the depth a sync `agent_send` callee runs at, or a refusal.
@@ -1139,11 +1154,56 @@ impl OpenFangKernel {
         let max = openfang_runtime::tool_runner::MAX_AGENT_CALL_DEPTH;
         if caller_depth >= max {
             return Err(format!(
-                "Inter-agent call depth exceeded (max {max}). \
+                "{SYNC_DEPTH_REFUSAL} (max {max}). \
                  A->B->C chain is too deep. Use the task queue instead."
             ));
         }
         Ok(caller_depth + 1)
+    }
+
+    /// ANAI-309: the chain a sync `agent_send` callee runs in. The caller's
+    /// chain comes from its own `wake_turns` entry (woken or sync-called),
+    /// else it is an origin turn rooted at the caller; either way the callee
+    /// is appended, so `current()` is the callee, which the bridge resolver
+    /// requires. Without this a chain alternating sync and async sends
+    /// re-rooted at every switch and never tripped cycle or depth.
+    ///
+    /// Mirrors `resolve_wake_base_lineage`: a caller entry that doesn't end at
+    /// the caller isn't the caller's turn, so the send is refused rather than
+    /// re-rooted. A reply-woken caller (lineage `None`) starts its own chain.
+    fn sync_callee_turn(
+        &self,
+        caller: Option<AgentId>,
+        callee: AgentId,
+    ) -> Result<WakeTurnState, String> {
+        let Some(caller) = caller else {
+            // No calling agent (API, auto-reply): nothing to inherit.
+            return Ok(WakeTurnState {
+                chain_id: None,
+                lineage: None,
+            });
+        };
+        let key = caller.to_string();
+        let (chain_id, base) = match self.wake_turns.get(&caller) {
+            Some(t) => (t.chain_id.clone(), t.lineage.clone()),
+            None => (None, None),
+        };
+        let base = match base {
+            None => openfang_types::wake::WakeLineage::root_at(key.clone()),
+            Some(l) if l.current() == Some(key.as_str()) => l,
+            Some(_) => {
+                warn!(caller = %key, "agent_send: caller's chain does not end at the caller, refusing (ANAI-309)");
+                return Err(
+                    "Refusing agent_send: this turn's call chain could not be read \
+                     (lineage does not end at the caller)."
+                        .to_string(),
+                );
+            }
+        };
+        Ok(WakeTurnState {
+            chain_id,
+            lineage: Some(base.extended(callee.to_string())),
+        })
     }
 
     /// Boot the kernel with configuration from the given path.
@@ -2941,7 +3001,7 @@ impl OpenFangKernel {
         turn_policy: TurnPolicy,
         trigger: TurnTrigger,
         wake: Option<WakeMint>,
-        sync_depth: Option<u32>,
+        sync_call: Option<SyncCall>,
     ) -> KernelResult<AgentLoopResult> {
         // Acquire per-agent lock to serialize concurrent messages for the same agent.
         // This prevents session corruption when multiple messages arrive in quick
@@ -2956,7 +3016,7 @@ impl OpenFangKernel {
         // After `_guard`, so it drops (and clears the registries) before the
         // lock is released.
         let _wake_scope = wake.map(|w| WakeTurnScope::install(self, agent_id, w));
-        let _sync_scope = sync_depth.map(|d| SyncCallScope::install(self, agent_id, d));
+        let _sync_scope = sync_call.map(|c| SyncCallScope::install(self, agent_id, c));
 
         // Enforce quota before running the agent loop
         self.scheduler
@@ -12133,6 +12193,8 @@ impl KernelHandle for OpenFangKernel {
         };
         let id = resolve(agent_id).ok_or_else(|| format!("Agent not found: {agent_id}"))?;
         let callee_depth = self.sync_callee_depth(sender_agent_id)?;
+        // The depth gate above already refused an unresolvable named caller.
+        let callee_turn = self.sync_callee_turn(sender_agent_id.and_then(resolve), id)?;
         // ANAI-84: inter-agent sends are agent-call-origin, not user-origin.
         let handle: Option<Arc<dyn KernelHandle>> = self
             .self_handle
@@ -12152,7 +12214,10 @@ impl KernelHandle for OpenFangKernel {
                 TurnPolicy::autonomous(),
                 TurnTrigger::AgentCall,
                 None,
-                Some(callee_depth),
+                Some(SyncCall {
+                    depth: callee_depth,
+                    turn: callee_turn,
+                }),
             )
             .await
             .map_err(|e| format!("Send failed: {e}"))?;
@@ -17545,12 +17610,12 @@ system_prompt = "You are a test agent."
         let sender = caller.to_string();
 
         {
-            let _scope = SyncCallScope::install(&kernel, caller, MAX_AGENT_CALL_DEPTH);
+            let _scope = SyncCallScope::install(&kernel, caller, depth_only(MAX_AGENT_CALL_DEPTH));
             let err = kernel
                 .send_to_agent_from("sync-target", "hi", Some(&sender))
                 .await
                 .expect_err("caller at max depth must be refused");
-            assert!(err.contains("depth exceeded"), "{err}");
+            assert!(err.starts_with(SYNC_DEPTH_REFUSAL), "{err}");
         }
         assert!(
             kernel.sync_call_depths.get(&caller).is_none(),
@@ -17560,7 +17625,8 @@ system_prompt = "You are a test agent."
         // Positive edge (security nit): one below max is admitted, and the
         // callee runs at exactly max, so an off-by-one in the +1 shows here.
         {
-            let _scope = SyncCallScope::install(&kernel, caller, MAX_AGENT_CALL_DEPTH - 1);
+            let _scope =
+                SyncCallScope::install(&kernel, caller, depth_only(MAX_AGENT_CALL_DEPTH - 1));
             assert_eq!(
                 kernel.sync_callee_depth(Some(&sender)),
                 Ok(MAX_AGENT_CALL_DEPTH)
@@ -17571,7 +17637,7 @@ system_prompt = "You are a test agent."
                 .send_to_agent_from("sync-target", "hi", Some(&sender))
                 .await;
             if let Err(e) = &res {
-                assert!(!e.contains("depth exceeded"), "MAX-1 refused: {e}");
+                assert!(!e.contains(SYNC_DEPTH_REFUSAL), "MAX-1 refused: {e}");
             }
         }
         assert_eq!(kernel.sync_callee_depth(None), Ok(1));
@@ -17583,7 +17649,7 @@ system_prompt = "You are a test agent."
         let k = kernel.clone();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let turn = tokio::spawn(async move {
-            let _scope = SyncCallScope::install(&k, caller, 2);
+            let _scope = SyncCallScope::install(&k, caller, depth_only(2));
             let _ = tx.send(());
             std::future::pending::<()>().await;
         });
@@ -17602,6 +17668,127 @@ system_prompt = "You are a test agent."
             .await
             .expect_err("unknown caller must fail closed");
         assert!(err.contains("not registered"), "{err}");
+
+        kernel.shutdown();
+    }
+
+    fn depth_only(depth: u32) -> SyncCall {
+        SyncCall {
+            depth,
+            turn: WakeTurnState {
+                chain_id: None,
+                lineage: None,
+            },
+        }
+    }
+
+    /// ANAI-309 (security F1): a sync-called turn publishes its caller's chain
+    /// extended by itself, so a bridge `agent_send_async` from inside it
+    /// continues the chain. The two-agent loop security described (woken A
+    /// sync-calls B, B async-wakes A) now shows A as a cycle. The entry lives
+    /// only as long as the sync turn, and a caller entry that doesn't end at
+    /// the caller is refused, never re-rooted.
+    #[tokio::test]
+    async fn sync_called_turn_carries_the_callers_chain() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        let (_tmp, kernel) = p1_kernel("openfang-309-mixed");
+        let a = kernel
+            .spawn_agent(test_manifest("mixed-a", "a", vec![]))
+            .expect("a spawns");
+        let b = kernel
+            .spawn_agent(test_manifest("mixed-b", "b", vec![]))
+            .expect("b spawns");
+        let (ka, kb) = (a.to_string(), b.to_string());
+
+        // Origin caller (no entry): rooted at the caller, then the callee.
+        let t = kernel.sync_callee_turn(Some(a), b).expect("origin caller");
+        assert_eq!(
+            t.lineage.map(|l| l.as_slice().to_vec()),
+            Some(vec![ka.clone(), kb.clone()])
+        );
+        assert_eq!(t.chain_id, None);
+
+        // No calling agent: nothing to inherit.
+        let t = kernel.sync_callee_turn(None, b).expect("no caller");
+        assert!(t.lineage.is_none() && t.chain_id.is_none());
+
+        // Woken A sync-calls B: B inherits A's chain id and lineage + B.
+        let (mut mint, _debt) = p1_mint(false, "discord:a");
+        mint.lineage =
+            openfang_types::wake::WakeLineage::from_agents(vec!["waker".into(), ka.clone()]);
+        let a_scope = WakeTurnScope::install(&kernel, a, mint);
+        let call = SyncCall {
+            depth: 1,
+            turn: kernel.sync_callee_turn(Some(a), b).expect("woken caller"),
+        };
+        {
+            let _b_scope = SyncCallScope::install(&kernel, b, call);
+            // Read as the bridge does for B's agent_send_async.
+            let l = kernel
+                .wake_lineage(&kb)
+                .expect("readable")
+                .expect("sync turn publishes lineage");
+            assert_eq!(l.current(), Some(kb.as_str()), "bridge resolver accepts it");
+            assert_eq!(
+                l.as_slice().to_vec(),
+                vec!["waker".to_string(), ka.clone(), kb.clone()]
+            );
+            assert!(l.would_cycle(&ka), "B -> A async is now a cycle");
+            assert_eq!(kernel.wake_chain_id(&kb).as_deref(), Some("chain-p1"));
+        }
+        assert!(
+            kernel.wake_turns.get(&b).is_none(),
+            "sync turn's chain outlived it"
+        );
+        drop(a_scope);
+
+        // Aborted sync turn clears its entry too.
+        let k = kernel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let turn = tokio::spawn(async move {
+            let call = SyncCall {
+                depth: 1,
+                turn: k.sync_callee_turn(Some(a), b).expect("origin caller"),
+            };
+            let _scope = SyncCallScope::install(&k, b, call);
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        });
+        rx.await.expect("scope installed");
+        assert!(kernel.wake_turns.get(&b).is_some());
+        turn.abort();
+        let _ = turn.await;
+        assert!(
+            kernel.wake_turns.get(&b).is_none(),
+            "sync turn's chain outlived an abort"
+        );
+
+        // Reply-woken caller publishes no lineage: B's chain starts at A.
+        let (mint, _debt) = p1_mint(true, "discord:r");
+        {
+            let _a = WakeTurnScope::install(&kernel, a, mint);
+            let t = kernel
+                .sync_callee_turn(Some(a), b)
+                .expect("reply-woken caller");
+            assert_eq!(
+                t.lineage.map(|l| l.as_slice().to_vec()),
+                Some(vec![ka.clone(), kb.clone()])
+            );
+        }
+
+        // Fail closed: a caller entry that doesn't end at the caller (p1_mint's
+        // lineage ends at "callee") is refused, not re-rooted, end to end.
+        let (mint, _debt) = p1_mint(false, "discord:x");
+        {
+            let _a = WakeTurnScope::install(&kernel, a, mint);
+            assert!(kernel.sync_callee_turn(Some(a), b).is_err());
+            let err = kernel
+                .send_to_agent_from("mixed-b", "hi", Some(&ka))
+                .await
+                .expect_err("mismatched caller chain must be refused");
+            assert!(err.contains("call chain could not be read"), "{err}");
+        }
+        assert!(kernel.wake_turns.get(&b).is_none());
 
         kernel.shutdown();
     }
