@@ -956,6 +956,16 @@ struct CompactionBasis {
     system_prompt: String,
 }
 
+/// ANAI-308: the lineage a woken turn scopes into `WAKE_LINEAGE` for its
+/// in-process tool calls. `None` for a reply wake, matching what
+/// `WakeTurnScope` publishes for the bridge path: that turn owes nobody, so a
+/// new send starts its own chain rather than extending the replier's.
+fn woken_turn_lineage(
+    envelope: &openfang_types::wake::WakeEnvelope,
+) -> Option<openfang_types::wake::WakeLineage> {
+    (!envelope.is_reply).then(|| envelope.lineage.clone())
+}
+
 /// What a woken turn installs into the per-agent registries (`reply_rights`,
 /// `wake_routes`) once it owns the agent's turn lock.
 struct WakeMint {
@@ -7479,6 +7489,13 @@ impl OpenFangKernel {
         // subprocess agent's tool call runs on the bridge-IPC task and never
         // sees it. ANAI-308: `WakeTurnScope` also publishes the lineage in
         // `wake_turns`, which `resolve_wake_base_lineage` reads next.
+        //
+        // A reply-woken turn gets NO task-local. Its envelope lineage is
+        // `root_at(replier)`, so scoping it would make this agent's new sends
+        // look like they came from the replier: a send back to the replier
+        // reads as a cycle, and any other send is charged to the replier's
+        // tree. Unscoped, the in-process path falls through to the registry,
+        // which holds no lineage for a reply wake, exactly as the bridge does.
         // ANAI-201: race the ENTIRE woken turn against the sender's deadline.
         //
         // This is the leg that makes the reply guarantee *bounded* instead of
@@ -7507,10 +7524,17 @@ impl OpenFangKernel {
         // Killing also removes the "late explicit reply" question entirely: no
         // live turn means no late reply to arbitrate.
         let deadline = envelope.timeout();
-        let timed = tokio::time::timeout(
-            deadline,
-            openfang_runtime::tool_runner::WAKE_LINEAGE.scope(envelope.lineage.clone(), send_fut),
-        )
+        let lineage = woken_turn_lineage(&envelope);
+        let timed = tokio::time::timeout(deadline, async move {
+            match lineage {
+                Some(l) => {
+                    openfang_runtime::tool_runner::WAKE_LINEAGE
+                        .scope(l, send_fut)
+                        .await
+                }
+                None => send_fut.await,
+            }
+        })
         .await;
 
         // Cleanup: `WakeTurnScope` dropped any reply-right that survived the
@@ -17390,6 +17414,88 @@ system_prompt = "You are a test agent."
         let _ = turn.await;
         assert_eq!(read(&kernel), None, "lineage outlived an aborted turn");
 
+        kernel.shutdown();
+    }
+
+    /// ANAI-308 (security nit): the bridge keys its lookup by
+    /// `resolved_agent_id.to_string()`, while lineage hops are the canonical
+    /// ids from `list_agents`. If those two formats ever drift, every nested
+    /// bridge send fails closed on `current() == sender`. Pin them together
+    /// with real spawned agents instead of hand-typed names.
+    #[tokio::test]
+    async fn wake_lineage_matches_the_bridge_sender_key_for_real_agent_ids() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        let (_tmp, kernel) = p1_kernel("openfang-308-real-ids");
+        let waker = kernel
+            .spawn_agent(test_manifest("lineage-waker", "w", vec![]))
+            .expect("waker spawns");
+        let callee = kernel
+            .spawn_agent(test_manifest("lineage-callee", "c", vec![]))
+            .expect("callee spawns");
+
+        // Hops as the send path builds them: canonical ids from list_agents.
+        let canonical = |name: &str| {
+            KernelHandle::list_agents(kernel.as_ref())
+                .into_iter()
+                .find(|a| a.name == name)
+                .expect("agent listed")
+                .id
+        };
+        let hops = vec![canonical("lineage-waker"), canonical("lineage-callee")];
+        assert_eq!(hops[0], waker.to_string(), "waker hop format");
+
+        let (mut mint, _debt) = p1_mint(false, "discord:a");
+        mint.lineage = openfang_types::wake::WakeLineage::from_agents(hops.clone());
+        let _scope = WakeTurnScope::install(&kernel, callee, mint);
+
+        // The key exactly as bridge_ipc builds it for the calling agent.
+        let sender = callee.to_string();
+        let l = kernel
+            .wake_lineage(&sender)
+            .expect("readable")
+            .expect("live turn publishes lineage");
+        assert_eq!(l.current(), Some(sender.as_str()));
+        assert_eq!(l.as_slice().to_vec(), hops);
+
+        drop(_scope);
+        kernel.shutdown();
+    }
+
+    /// ANAI-308 (security R1): a reply-woken turn's envelope lineage is
+    /// `root_at(replier)`. The in-process path must not scope it, or A woken
+    /// by B's reply would see A->B as a cycle and charge A->C to B's tree.
+    /// Both paths must agree: no task-local here, no registry lineage there.
+    #[tokio::test]
+    async fn reply_woken_turn_scopes_no_lineage_on_either_path() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        let envelope = |is_reply| openfang_types::wake::WakeEnvelope {
+            target: "a".into(),
+            sender: "b".into(),
+            message: "m".into(),
+            lineage: openfang_types::wake::WakeLineage::root_at("b"),
+            trigger: TurnTrigger::AgentCall,
+            origin: None,
+            is_reply,
+            surface_to: None,
+            reply_kind: Default::default(),
+            timeout_secs: None,
+            requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
+        };
+        assert!(woken_turn_lineage(&envelope(true)).is_none());
+        assert_eq!(
+            woken_turn_lineage(&envelope(false)).map(|l| l.as_slice().to_vec()),
+            Some(vec!["b".to_string()])
+        );
+
+        // The bridge path's view of the same reply wake.
+        let (_tmp, kernel) = p1_kernel("openfang-308-reply-scope");
+        let x: AgentId = AgentId(uuid::Uuid::new_v4());
+        let (mint, _debt) = p1_mint(true, "discord:r");
+        let _scope = WakeTurnScope::install(&kernel, x, mint);
+        assert_eq!(kernel.wake_lineage(&x.to_string()).unwrap(), None);
+        drop(_scope);
         kernel.shutdown();
     }
 
