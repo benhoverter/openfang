@@ -391,18 +391,31 @@ pub fn current_agent_depth() -> u32 {
 /// which runs on the bridge-IPC task, so the kernel registry is read next.
 /// A registry read that can't be trusted refuses the send (`Err`) instead of
 /// re-rooting, because a fresh root means fresh depth and a fresh tree budget.
+///
+/// ANAI-309 L1: an in-process sync callee runs inline on its caller's task, so
+/// it sees the CALLER's task-local (`current` = caller, not this agent). The
+/// task-local is trusted only when it ends at `sender`; otherwise the kernel
+/// registry, which holds the callee's own `caller -> callee` chain, decides.
 fn resolve_wake_base_lineage(
     sender: &str,
     kh: &dyn KernelHandle,
 ) -> Result<openfang_types::wake::WakeLineage, String> {
-    if let Ok(l) = WAKE_LINEAGE.try_with(|l| l.clone()) {
-        return Ok(l);
+    let scoped = WAKE_LINEAGE.try_with(|l| l.clone()).ok();
+    if let Some(l) = &scoped {
+        if l.current() == Some(sender) {
+            return Ok(l.clone());
+        }
     }
     let refuse = |why: String| {
         warn!(sender = %sender, %why, "agent_send_async: wake lineage unreadable, refusing (ANAI-308)");
         format!("Refusing async wake: this turn's call chain could not be read ({why}).")
     };
     match kh.wake_lineage(sender).map_err(refuse)? {
+        // Inside another agent's chain with no entry of our own: rooting here
+        // would be a fresh tree, so fail closed.
+        None if scoped.is_some() => Err(refuse(
+            "inherited chain belongs to another agent and this turn has no entry".into(),
+        )),
         None => Ok(openfang_types::wake::WakeLineage::root_at(sender)),
         // The inbound chain's last hop is this agent. Anything else means the
         // entry isn't this turn's, so extending it would be a guess.
@@ -9323,6 +9336,46 @@ mod tests {
                 assert!(base.would_cycle("b"), "self-wake must be a cycle");
                 // A genuine onward hop to a fresh agent is still allowed.
                 assert!(!base.would_cycle("c"));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inline_sync_callee_uses_its_own_entry_not_callers_task_local() {
+        // ANAI-309 L1: woken in-process A ([w, a] scoped) sync-calls in-process
+        // B, which runs inline on A's task. The kernel published B's own chain
+        // [w, a, b]; B's async send must extend that, not A's task-local.
+        let fake = FakeKernelHandle::new();
+        fake.wake_lineages.lock().unwrap().insert(
+            "b".into(),
+            openfang_types::wake::WakeLineage::from_agents(vec![
+                "w".into(),
+                "a".into(),
+                "b".into(),
+            ]),
+        );
+        let callers = openfang_types::wake::WakeLineage::from_agents(vec!["w".into(), "a".into()]);
+        WAKE_LINEAGE
+            .scope(callers, async {
+                let base = resolve_wake_base_lineage("b", &fake).unwrap();
+                assert_eq!(base.extended("c").as_slice(), &["w", "a", "b", "c"]);
+                assert!(base.would_cycle("b"), "C -> B must now be a cycle");
+                // The caller's own sends still use its task-local.
+                let a = resolve_wake_base_lineage("a", &fake).unwrap();
+                assert_eq!(a.as_slice(), &["w", "a"]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn inline_sync_callee_without_entry_fails_closed() {
+        // Inside another agent's chain with no entry of our own: refuse rather
+        // than root a fresh tree.
+        let callers = openfang_types::wake::WakeLineage::from_agents(vec!["w".into(), "a".into()]);
+        WAKE_LINEAGE
+            .scope(callers, async {
+                let err = resolve_wake_base_lineage("b", &FakeKernelHandle::new()).unwrap_err();
+                assert!(err.starts_with("Refusing async wake"), "{err}");
             })
             .await;
     }

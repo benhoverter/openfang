@@ -1132,6 +1132,10 @@ impl Drop for SyncCallScope<'_> {
 /// reworded message can't make them pass vacuously.
 const SYNC_DEPTH_REFUSAL: &str = "Inter-agent call depth exceeded";
 
+/// Start of the sync `agent_send` refusal for a caller chain that can't be
+/// trusted (ANAI-309), shared with the tests for the same reason.
+const SYNC_CHAIN_REFUSAL: &str = "Refusing agent_send: this turn's call chain could not be read";
+
 impl OpenFangKernel {
     /// ANAI-308: the depth a sync `agent_send` callee runs at, or a refusal.
     /// The caller's depth comes from the kernel, not the runtime task-local,
@@ -1193,13 +1197,14 @@ impl OpenFangKernel {
             Some(l) if l.current() == Some(key.as_str()) => l,
             Some(_) => {
                 warn!(caller = %key, "agent_send: caller's chain does not end at the caller, refusing (ANAI-309)");
-                return Err(
-                    "Refusing agent_send: this turn's call chain could not be read \
-                     (lineage does not end at the caller)."
-                        .to_string(),
-                );
+                return Err(format!(
+                    "{SYNC_CHAIN_REFUSAL} (lineage does not end at the caller)."
+                ));
             }
         };
+        // An origin caller has no chain id; mint one here so the callee's
+        // async sends trace under the same chain the lineage is rooted in.
+        let chain_id = chain_id.or_else(|| Some(uuid::Uuid::new_v4().to_string()));
         Ok(WakeTurnState {
             chain_id,
             lineage: Some(base.extended(callee.to_string())),
@@ -17706,7 +17711,8 @@ system_prompt = "You are a test agent."
             t.lineage.map(|l| l.as_slice().to_vec()),
             Some(vec![ka.clone(), kb.clone()])
         );
-        assert_eq!(t.chain_id, None);
+        let minted = t.chain_id.expect("origin caller mints a chain id");
+        assert!(uuid::Uuid::parse_str(&minted).is_ok(), "{minted}");
 
         // No calling agent: nothing to inherit.
         let t = kernel.sync_callee_turn(None, b).expect("no caller");
@@ -17786,7 +17792,7 @@ system_prompt = "You are a test agent."
                 .send_to_agent_from("mixed-b", "hi", Some(&ka))
                 .await
                 .expect_err("mismatched caller chain must be refused");
-            assert!(err.contains("call chain could not be read"), "{err}");
+            assert!(err.starts_with(SYNC_CHAIN_REFUSAL), "{err}");
         }
         assert!(kernel.wake_turns.get(&b).is_none());
 
