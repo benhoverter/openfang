@@ -973,13 +973,23 @@ struct WakeMint {
 
 /// ANAI-307 P0: the audit-line suffix naming a wake's chain, thread and leg.
 /// Empty for a payload from before the ids existed.
+///
+/// Only the kernel writes these ids today, but the log line must not trust
+/// that: a value prints only if it parses as a UUID, and then in canonical
+/// form, so a future writer can't inject text into the audit line.
 fn wake_id_suffix(env: &openfang_types::wake::WakeEnvelope) -> String {
+    fn id(v: &str) -> String {
+        match uuid::Uuid::parse_str(v) {
+            Ok(u) => u.hyphenated().to_string(),
+            Err(_) => "<non-uuid>".to_string(),
+        }
+    }
     let mut s = String::new();
     if let Some(chain) = env.chain_id.as_deref() {
-        s.push_str(&format!(" chain_id={chain}"));
+        s.push_str(&format!(" chain_id={}", id(chain)));
     }
     if let Some(thread) = env.thread_id.as_deref() {
-        s.push_str(&format!(" thread_id={thread}"));
+        s.push_str(&format!(" thread_id={}", id(thread)));
     }
     if !s.is_empty() {
         s.push_str(if env.is_reply {
@@ -17921,15 +17931,32 @@ system_prompt = "You are a test agent."
     #[test]
     fn wake_id_suffix_names_chain_thread_and_leg_and_is_empty_for_old_payloads() {
         let mut env = anai198_envelope("s", "t");
+        env.chain_id = Some("6f1c2a5e-8b3d-4e7a-9c10-2d4b6e8f0a11".into());
+        env.thread_id = Some("0b9e4d2c-1a3f-4c5b-8d6e-7f8091a2b3c4".into());
         assert_eq!(
             wake_id_suffix(&env),
-            " chain_id=chain-198 thread_id=thread-198 leg=request"
+            " chain_id=6f1c2a5e-8b3d-4e7a-9c10-2d4b6e8f0a11 \
+             thread_id=0b9e4d2c-1a3f-4c5b-8d6e-7f8091a2b3c4 leg=request"
         );
         env.is_reply = true;
         assert!(wake_id_suffix(&env).ends_with(" leg=reply"));
         env.chain_id = None;
         env.thread_id = None;
         assert_eq!(wake_id_suffix(&env), "");
+    }
+
+    #[test]
+    fn wake_id_suffix_never_prints_a_non_uuid_value() {
+        let mut env = anai198_envelope("s", "t");
+        env.chain_id = Some("x\nFAKE audit line chain_id=evil".into());
+        env.thread_id = Some("thread-198".into());
+        assert_eq!(
+            wake_id_suffix(&env),
+            " chain_id=<non-uuid> thread_id=<non-uuid> leg=request"
+        );
+        // A braced UUID is valid but prints in canonical hyphenated form.
+        env.chain_id = Some("{6F1C2A5E-8B3D-4E7A-9C10-2D4B6E8F0A11}".into());
+        assert!(wake_id_suffix(&env).starts_with(" chain_id=6f1c2a5e-8b3d-4e7a-9c10-2d4b6e8f0a11 "));
     }
 
     /// The other half of the contract: a callee that DID call
