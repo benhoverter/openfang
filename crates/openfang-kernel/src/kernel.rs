@@ -1118,6 +1118,34 @@ impl Drop for SyncCallScope<'_> {
 }
 
 impl OpenFangKernel {
+    /// ANAI-308: the depth a sync `agent_send` callee runs at, or a refusal.
+    /// The caller's depth comes from the kernel, not the runtime task-local,
+    /// which a bridge tool call never sees. A named caller we can't resolve
+    /// fails closed: a guessed 0 resets the bound.
+    fn sync_callee_depth(&self, sender_agent_id: Option<&str>) -> Result<u32, String> {
+        let caller_depth = match sender_agent_id {
+            None => 0,
+            Some(s) => {
+                let caller = s
+                    .parse::<AgentId>()
+                    .ok()
+                    .or_else(|| self.registry.find_by_name(s).map(|e| e.id))
+                    .ok_or_else(|| {
+                        format!("Refusing agent_send: calling agent '{s}' is not registered.")
+                    })?;
+                self.sync_call_depths.get(&caller).map(|d| *d).unwrap_or(0)
+            }
+        };
+        let max = openfang_runtime::tool_runner::MAX_AGENT_CALL_DEPTH;
+        if caller_depth >= max {
+            return Err(format!(
+                "Inter-agent call depth exceeded (max {max}). \
+                 A->B->C chain is too deep. Use the task queue instead."
+            ));
+        }
+        Ok(caller_depth + 1)
+    }
+
     /// Boot the kernel with configuration from the given path.
     pub fn boot(config_path: Option<&Path>) -> KernelResult<Self> {
         let config = load_config(config_path);
@@ -12104,25 +12132,7 @@ impl KernelHandle for OpenFangKernel {
                 .or_else(|| self.registry.find_by_name(s).map(|e| e.id))
         };
         let id = resolve(agent_id).ok_or_else(|| format!("Agent not found: {agent_id}"))?;
-        // ANAI-308: the caller's sync depth comes from the kernel, not the
-        // runtime task-local, which a bridge tool call never sees. A named
-        // caller we can't resolve fails closed: a guessed 0 resets the bound.
-        let caller_depth = match sender_agent_id {
-            None => 0,
-            Some(s) => {
-                let caller = resolve(s).ok_or_else(|| {
-                    format!("Refusing agent_send: calling agent '{s}' is not registered.")
-                })?;
-                self.sync_call_depths.get(&caller).map(|d| *d).unwrap_or(0)
-            }
-        };
-        let max = openfang_runtime::tool_runner::MAX_AGENT_CALL_DEPTH;
-        if caller_depth >= max {
-            return Err(format!(
-                "Inter-agent call depth exceeded (max {max}). \
-                 A->B->C chain is too deep. Use the task queue instead."
-            ));
-        }
+        let callee_depth = self.sync_callee_depth(sender_agent_id)?;
         // ANAI-84: inter-agent sends are agent-call-origin, not user-origin.
         let handle: Option<Arc<dyn KernelHandle>> = self
             .self_handle
@@ -12142,7 +12152,7 @@ impl KernelHandle for OpenFangKernel {
                 TurnPolicy::autonomous(),
                 TurnTrigger::AgentCall,
                 None,
-                Some(caller_depth + 1),
+                Some(callee_depth),
             )
             .await
             .map_err(|e| format!("Send failed: {e}"))?;
@@ -17542,6 +17552,29 @@ system_prompt = "You are a test agent."
                 .expect_err("caller at max depth must be refused");
             assert!(err.contains("depth exceeded"), "{err}");
         }
+        assert!(
+            kernel.sync_call_depths.get(&caller).is_none(),
+            "depth outlived the called turn"
+        );
+
+        // Positive edge (security nit): one below max is admitted, and the
+        // callee runs at exactly max, so an off-by-one in the +1 shows here.
+        {
+            let _scope = SyncCallScope::install(&kernel, caller, MAX_AGENT_CALL_DEPTH - 1);
+            assert_eq!(
+                kernel.sync_callee_depth(Some(&sender)),
+                Ok(MAX_AGENT_CALL_DEPTH)
+            );
+            // End to end: the gate admits it. The stub LLM then errors, which
+            // is a turn failure, not a depth refusal.
+            let res = kernel
+                .send_to_agent_from("sync-target", "hi", Some(&sender))
+                .await;
+            if let Err(e) = &res {
+                assert!(!e.contains("depth exceeded"), "MAX-1 refused: {e}");
+            }
+        }
+        assert_eq!(kernel.sync_callee_depth(None), Ok(1));
         assert!(
             kernel.sync_call_depths.get(&caller).is_none(),
             "depth outlived the called turn"
