@@ -33,6 +33,10 @@
 //!   extends the REAL `root -> ... -> this` chain instead of re-rooting at the
 //!   sender each hop. A multi-hop ring `A -> B -> A` is caught and depth accrues
 //!   across agents (5th hop trips [`DEFAULT_MAX_WAKE_DEPTH`]).
+//!   Subprocess agents call tools on the bridge-IPC task, which never sees that
+//!   task-local; since ANAI-308 the kernel also publishes the lineage in a
+//!   per-turn registry (`KernelHandle::wake_lineage`), and a lookup that can't
+//!   be trusted refuses the send rather than re-rooting.
 //! * **req 10 (per-tree budget):** implemented since ANAI-111. The producer
 //!   charges each wake to its [`WakeLineage::root`] via a per-root sliding-window
 //!   budget (`wake_tree_admit` in openfang-runtime/src/tool_runner.rs), which

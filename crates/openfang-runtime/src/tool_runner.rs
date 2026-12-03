@@ -386,10 +386,29 @@ pub fn current_agent_depth() -> u32 {
 /// (req 4) / depth (req 9) enforce against actual ancestry. On an origin turn
 /// (channel / cron / API) the task-local is unset and there is no ancestry, so
 /// the chain is rooted at `sender`, exactly as v1.
-fn resolve_wake_base_lineage(sender: &str) -> openfang_types::wake::WakeLineage {
-    WAKE_LINEAGE
-        .try_with(|l| l.clone())
-        .unwrap_or_else(|_| openfang_types::wake::WakeLineage::root_at(sender))
+///
+/// ANAI-308: the task-local never reaches a subprocess agent's tool call,
+/// which runs on the bridge-IPC task, so the kernel registry is read next.
+/// A registry read that can't be trusted refuses the send (`Err`) instead of
+/// re-rooting, because a fresh root means fresh depth and a fresh tree budget.
+fn resolve_wake_base_lineage(
+    sender: &str,
+    kh: &dyn KernelHandle,
+) -> Result<openfang_types::wake::WakeLineage, String> {
+    if let Ok(l) = WAKE_LINEAGE.try_with(|l| l.clone()) {
+        return Ok(l);
+    }
+    let refuse = |why: String| {
+        warn!(sender = %sender, %why, "agent_send_async: wake lineage unreadable, refusing (ANAI-308)");
+        format!("Refusing async wake: this turn's call chain could not be read ({why}).")
+    };
+    match kh.wake_lineage(sender).map_err(refuse)? {
+        None => Ok(openfang_types::wake::WakeLineage::root_at(sender)),
+        // The inbound chain's last hop is this agent. Anything else means the
+        // entry isn't this turn's, so extending it would be a guess.
+        Some(l) if l.current() == Some(sender) => Ok(l),
+        Some(_) => Err(refuse("lineage does not end at the caller".into())),
+    }
 }
 
 /// Execute a tool by name with the given input, returning a ToolResult.
@@ -5101,7 +5120,7 @@ async fn tool_agent_send_async(
     // yields the true root->...->this->target chain — cross-hop cycle (req 4)
     // and depth (req 9) now enforce for real, not just self-wake / single-hop.
     // On an origin turn (no task-local) it roots at the sender, exactly as v1.
-    let lineage = resolve_wake_base_lineage(sender);
+    let lineage = resolve_wake_base_lineage(sender, kh.as_ref())?;
     if lineage.would_cycle(&target) {
         return Err(format!(
             "Refusing async wake: '{target}' is already in the call chain (cycle)."
@@ -9280,7 +9299,7 @@ mod tests {
     async fn wake_lineage_absent_roots_at_sender() {
         // Origin turn: no task-local scoped. Base = [sender]; only self-wake
         // is a cycle — identical to v1 behavior for channel / cron / API turns.
-        let base = resolve_wake_base_lineage("agent-a");
+        let base = resolve_wake_base_lineage("agent-a", &FakeKernelHandle::new()).unwrap();
         assert_eq!(base.as_slice(), &["agent-a"]);
         assert!(
             base.would_cycle("agent-a"),
@@ -9296,7 +9315,7 @@ mod tests {
         let inbound = openfang_types::wake::WakeLineage::from_agents(vec!["a".into(), "b".into()]);
         WAKE_LINEAGE
             .scope(inbound, async {
-                let base = resolve_wake_base_lineage("b");
+                let base = resolve_wake_base_lineage("b", &FakeKernelHandle::new()).unwrap();
                 // The REAL chain is used, NOT re-rooted at the sender.
                 assert_eq!(base.as_slice(), &["a", "b"]);
                 // Cross-hop cycle now caught: B waking A (A -> B -> A) is refused.
@@ -9321,7 +9340,7 @@ mod tests {
         );
         WAKE_LINEAGE
             .scope(inbound, async {
-                let base = resolve_wake_base_lineage("d");
+                let base = resolve_wake_base_lineage("d", &FakeKernelHandle::new()).unwrap();
                 assert_eq!(base.depth(), 4);
                 let next = base.extended("e");
                 assert!(
@@ -9750,6 +9769,109 @@ mod tests {
         let env = sent_envelope(&fake, 0);
         assert_eq!(env.chain_id.as_deref(), Some("chain-inbound"));
         assert!(env.thread_id.is_some());
+    }
+
+    // --- ANAI-308: lineage over the bridge ---
+    //
+    // A subprocess agent's tool call runs on the bridge-IPC task, where the
+    // `WAKE_LINEAGE` task-local is never set. These tests drive the tool with
+    // no task-local, exactly that condition, so the lineage can only come from
+    // the kernel registry. Before ANAI-308 every one of them re-rooted at the
+    // sender: the cycle and depth sends were admitted and the root was the
+    // sender.
+
+    fn bridge_fake(sender: &str, inbound: &[&str], targets: &[&str]) -> Arc<FakeKernelHandle> {
+        let mut fake = FakeKernelHandle::new().with_opaque_agent(sender);
+        for t in targets {
+            fake = fake.with_opaque_agent(t);
+        }
+        if !inbound.is_empty() {
+            fake.wake_lineages.lock().unwrap().insert(
+                sender.into(),
+                openfang_types::wake::WakeLineage::from_agents(
+                    inbound.iter().map(|s| s.to_string()).collect(),
+                ),
+            );
+        }
+        Arc::new(fake)
+    }
+
+    async fn bridge_send(
+        fake: &Arc<FakeKernelHandle>,
+        sender: &str,
+        target: &str,
+    ) -> Result<String, String> {
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        let input = serde_json::json!({"agent_id": target, "message": "go"});
+        tool_agent_send_async(&input, Some(&handle), Some(sender)).await
+    }
+
+    #[tokio::test]
+    async fn bridge_send_refuses_the_cross_hop_cycle() {
+        // A woke B; B (a subprocess agent) tries to wake A back.
+        let fake = bridge_fake("lb-b", &["lb-a", "lb-b"], &["lb-a"]);
+        let err = bridge_send(&fake, "lb-b", "lb-a").await.unwrap_err();
+        assert!(err.contains("cycle"), "got: {err}");
+        assert!(fake.wake_payloads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bridge_send_enforces_depth_across_hops() {
+        let fake = bridge_fake("lb-d", &["lb-a", "lb-b", "lb-c", "lb-d"], &["lb-e"]);
+        let err = bridge_send(&fake, "lb-d", "lb-e").await.unwrap_err();
+        assert!(err.contains("depth"), "got: {err}");
+        assert!(fake.wake_payloads.lock().unwrap().is_empty());
+    }
+
+    // Enqueues, so it serializes against the tests that saturate the window.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn bridge_send_keeps_the_original_root_on_later_hops() {
+        let _guard = WAKE_EMIT_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reset_wake_emit_window();
+        let fake = bridge_fake("lb-b", &["lb-a", "lb-b"], &["lb-c"]);
+        bridge_send(&fake, "lb-b", "lb-c").await.unwrap();
+        let env = sent_envelope(&fake, 0);
+        // The tree budget keys on `root()`, so hop 2 is charged to A, not B.
+        assert_eq!(env.lineage.as_slice(), &["lb-a", "lb-b", "lb-c"]);
+        assert_eq!(env.lineage.root(), Some("lb-a"));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn bridge_send_with_no_live_wake_roots_at_the_sender() {
+        let _guard = WAKE_EMIT_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reset_wake_emit_window();
+        // Origin turn, reply-woken turn, or a woken turn that has ended.
+        let fake = bridge_fake("lb-b", &[], &["lb-c"]);
+        bridge_send(&fake, "lb-b", "lb-c").await.unwrap();
+        assert_eq!(
+            sent_envelope(&fake, 0).lineage.as_slice(),
+            &["lb-b", "lb-c"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_send_fails_closed_when_the_lineage_lookup_fails() {
+        let fake = bridge_fake("lb-b", &[], &["lb-c"]);
+        fake.wake_lineage_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = bridge_send(&fake, "lb-b", "lb-c").await.unwrap_err();
+        assert!(err.contains("could not be read"), "got: {err}");
+        assert!(fake.wake_payloads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn bridge_send_fails_closed_when_the_lineage_is_not_the_callers() {
+        // An entry that doesn't end at the caller is not this turn's chain.
+        let fake = bridge_fake("lb-b", &["lb-a", "lb-x"], &["lb-c"]);
+        let err = bridge_send(&fake, "lb-b", "lb-c").await.unwrap_err();
+        assert!(err.contains("could not be read"), "got: {err}");
+        assert!(fake.wake_payloads.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -11277,6 +11399,11 @@ mod tests {
         wake_routes: std::sync::Mutex<std::collections::HashMap<String, String>>,
         // ANAI-307 P0: per-agent inbound chain id.
         wake_chains: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        // ANAI-308: per-agent inbound lineage, and a switch that makes the
+        // lookup fail (the fail-closed path).
+        wake_lineages:
+            std::sync::Mutex<std::collections::HashMap<String, openfang_types::wake::WakeLineage>>,
+        wake_lineage_fails: std::sync::atomic::AtomicBool,
         channel_sends: std::sync::Mutex<Vec<(String, String, String)>>,
         wake_payloads: std::sync::Mutex<Vec<Vec<u8>>>,
     }
@@ -11325,6 +11452,8 @@ mod tests {
                 own_routes: std::sync::Mutex::new(std::collections::HashMap::new()),
                 wake_routes: std::sync::Mutex::new(std::collections::HashMap::new()),
                 wake_chains: std::sync::Mutex::new(std::collections::HashMap::new()),
+                wake_lineages: std::sync::Mutex::new(std::collections::HashMap::new()),
+                wake_lineage_fails: std::sync::atomic::AtomicBool::new(false),
                 channel_sends: std::sync::Mutex::new(Vec::new()),
                 wake_payloads: std::sync::Mutex::new(Vec::new()),
             }
@@ -13494,6 +13623,18 @@ mod tests {
         }
         fn wake_chain_id(&self, agent_id: &str) -> Option<String> {
             self.wake_chains.lock().unwrap().get(agent_id).cloned()
+        }
+        fn wake_lineage(
+            &self,
+            agent_id: &str,
+        ) -> Result<Option<openfang_types::wake::WakeLineage>, String> {
+            if self
+                .wake_lineage_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("lookup failed".into());
+            }
+            Ok(self.wake_lineages.lock().unwrap().get(agent_id).cloned())
         }
         async fn get_channel_default_recipient(&self, channel: &str) -> Option<String> {
             (channel == "discord").then(|| "config-default".to_string())

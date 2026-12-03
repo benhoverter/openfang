@@ -373,12 +373,12 @@ pub struct OpenFangKernel {
     /// A registry rather than a task-local because bridge tool calls run on
     /// another task.
     wake_routes: dashmap::DashMap<AgentId, String>,
-    /// ANAI-307 P0: the inbound wake's `chain_id` for each agent's current
-    /// woken turn, so a nested `agent_send_async` joins the same chain. Same
-    /// lifecycle and reasons as `wake_routes`: set and cleared by
-    /// `WakeTurnScope`, a registry because bridge tool calls run on another
-    /// task. Set for reply-woken turns too.
-    wake_chains: dashmap::DashMap<AgentId, String>,
+    /// ANAI-307 P0 + ANAI-308: one entry per agent whose woken turn is live
+    /// right now, carrying what a nested `agent_send_async` inherits (chain
+    /// id, lineage). Same lifecycle and reasons as `wake_routes`: set and
+    /// cleared by `WakeTurnScope`, a registry because bridge tool calls run on
+    /// another task. Present for reply-woken turns too.
+    wake_turns: dashmap::DashMap<AgentId, WakeTurnState>,
     /// Per-agent stash of the active run's [`ApprovalOrigin`] (Piece 3, ANAI-82).
     /// The bridge-IPC tool-call path runs on a separate task with no handle to
     /// the run's origin stack, so it resolves a push target by looking up the
@@ -964,11 +964,23 @@ struct WakeMint {
     task_id: String,
     surface_to: Option<String>,
     /// ANAI-307 P0: the inbound wake's ids, baked into the reply-right and
-    /// (chain only) published in `wake_chains`.
+    /// (chain only) published in `wake_turns`.
     chain_id: Option<String>,
     thread_id: Option<String>,
+    /// ANAI-308: the inbound wake's lineage, published in `wake_turns` for an
+    /// origination wake so a bridge-driven nested send extends the real chain.
+    lineage: openfang_types::wake::WakeLineage,
     /// Set when the scope ends: `true` if the reply-right was never consumed.
     debt: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a live woken turn publishes for its own nested sends (`wake_turns`).
+struct WakeTurnState {
+    chain_id: Option<String>,
+    /// `None` on a reply-woken turn: a reply wake carries the replier's
+    /// lineage, not this agent's, and the turn owes nobody, so a new send
+    /// from it starts its own chain (the ANAI-307 rule).
+    lineage: Option<openfang_types::wake::WakeLineage>,
 }
 
 /// ANAI-307 P0: the audit-line suffix naming a wake's chain, thread and leg.
@@ -1032,14 +1044,14 @@ impl<'k> WakeTurnScope<'k> {
                 .with_ids(mint.chain_id.clone(), mint.thread_id.clone()),
             );
         }
-        match mint.chain_id {
-            Some(chain) => {
-                kernel.wake_chains.insert(agent, chain);
-            }
-            None => {
-                kernel.wake_chains.remove(&agent);
-            }
-        }
+        // Always written, so a leftover entry can never survive into this turn.
+        kernel.wake_turns.insert(
+            agent,
+            WakeTurnState {
+                chain_id: mint.chain_id,
+                lineage: (!mint.is_reply).then_some(mint.lineage),
+            },
+        );
         match mint.surface_to {
             Some(route) => {
                 kernel.wake_routes.insert(agent, route);
@@ -1060,7 +1072,7 @@ impl Drop for WakeTurnScope<'_> {
     fn drop(&mut self) {
         let unconsumed = self.kernel.reply_rights.remove(&self.agent).is_some();
         self.kernel.wake_routes.remove(&self.agent);
-        self.kernel.wake_chains.remove(&self.agent);
+        self.kernel.wake_turns.remove(&self.agent);
         self.debt
             .store(unconsumed, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1817,7 +1829,7 @@ impl OpenFangKernel {
             wake_turn_locks: dashmap::DashMap::new(),
             reply_rights: dashmap::DashMap::new(),
             wake_routes: dashmap::DashMap::new(),
-            wake_chains: dashmap::DashMap::new(),
+            wake_turns: dashmap::DashMap::new(),
             active_run_origins: dashmap::DashMap::new(),
             approval_prompt_coords: dashmap::DashMap::new(),
             self_handle: OnceLock::new(),
@@ -7432,6 +7444,7 @@ impl OpenFangKernel {
                 surface_to: envelope.surface_to.clone(),
                 chain_id: envelope.chain_id.clone(),
                 thread_id: envelope.thread_id.clone(),
+                lineage: envelope.lineage.clone(),
                 debt: debt.clone(),
             }),
         );
@@ -7462,10 +7475,10 @@ impl OpenFangKernel {
         // serializes wakes for this target (ANAI-197) and `WakeTurnScope`
         // confines the mint to the span that also owns `agent_msg_locks`, so
         // non-woken turns for the same agent cannot see it either.
-        // The lineage task-local still wraps the in-process send future: it is
-        // read only by in-process `resolve_wake_base_lineage`, never across the
-        // IPC boundary, so it correctly stays a task-local. The reply-right no
-        // longer does — it lives in the registry above and crosses both drivers.
+        // The lineage task-local still wraps the in-process send future, but a
+        // subprocess agent's tool call runs on the bridge-IPC task and never
+        // sees it. ANAI-308: `WakeTurnScope` also publishes the lineage in
+        // `wake_turns`, which `resolve_wake_base_lineage` reads next.
         // ANAI-201: race the ENTIRE woken turn against the sender's deadline.
         //
         // This is the leg that makes the reply guarantee *bounded* instead of
@@ -11906,7 +11919,19 @@ impl KernelHandle for OpenFangKernel {
 
     fn wake_chain_id(&self, agent_id: &str) -> Option<String> {
         let id: AgentId = agent_id.parse().ok()?;
-        self.wake_chains.get(&id).map(|c| c.clone())
+        self.wake_turns.get(&id).and_then(|t| t.chain_id.clone())
+    }
+
+    fn wake_lineage(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<openfang_types::wake::WakeLineage>, String> {
+        // Fail closed: an id we can't key by could hide a live woken turn, and
+        // treating that as "no turn" would hand the send a fresh root.
+        let id: AgentId = agent_id
+            .parse()
+            .map_err(|_| format!("malformed caller id '{agent_id}'"))?;
+        Ok(self.wake_turns.get(&id).and_then(|t| t.lineage.clone()))
     }
 
     /// ANAI-125: expose the originator's own channel binding as a `surface_to`
@@ -17134,6 +17159,10 @@ system_prompt = "You are a test agent."
                 surface_to: Some(route.into()),
                 chain_id: Some("chain-p1".into()),
                 thread_id: Some("thread-p1".into()),
+                lineage: openfang_types::wake::WakeLineage::from_agents(vec![
+                    "waker".into(),
+                    "callee".into(),
+                ]),
                 debt: debt.clone(),
             },
             debt,
@@ -17193,7 +17222,7 @@ system_prompt = "You are a test agent."
             "route outlived the turn"
         );
         assert!(
-            kernel.wake_chains.get(&x).is_none(),
+            kernel.wake_turns.get(&x).is_none(),
             "chain id outlived the turn"
         );
         assert!(
@@ -17226,7 +17255,11 @@ system_prompt = "You are a test agent."
             // ANAI-307 P0: the chain id is published for nested sends, and
             // the right carries both ids so the reply joins the trace.
             assert_eq!(
-                kernel.wake_chains.get(&x).map(|c| c.clone()).as_deref(),
+                kernel
+                    .wake_turns
+                    .get(&x)
+                    .and_then(|t| t.chain_id.clone())
+                    .as_deref(),
                 Some("chain-p1")
             );
             let right = kernel.reply_rights.remove(&x).map(|(_, r)| r);
@@ -17235,7 +17268,7 @@ system_prompt = "You are a test agent."
             assert_eq!(right.thread_id(), Some("thread-p1"));
         }
         assert!(kernel.wake_routes.get(&x).is_none());
-        assert!(kernel.wake_chains.get(&x).is_none());
+        assert!(kernel.wake_turns.get(&x).is_none());
         assert!(!debt.load(std::sync::atomic::Ordering::SeqCst));
 
         // Origination wake, callee never answers: debt outstanding.
@@ -17258,7 +17291,7 @@ system_prompt = "You are a test agent."
             );
             assert!(kernel.wake_routes.get(&x).is_some());
             assert!(
-                kernel.wake_chains.get(&x).is_some(),
+                kernel.wake_turns.get(&x).is_some(),
                 "a reply-woken turn still belongs to its chain"
             );
         }
@@ -17307,6 +17340,55 @@ system_prompt = "You are a test agent."
             None,
             "chain outlived an aborted turn"
         );
+
+        kernel.shutdown();
+    }
+
+    /// ANAI-308: `wake_lineage` shares the chain id's registry entry, so it
+    /// has the same lifetime: published for a live origination wake, gone
+    /// after the turn ends or is aborted. A reply-woken turn publishes none
+    /// (it owes nobody, so a new send starts its own chain), and an id that
+    /// can't be keyed is an error, never "no turn".
+    #[tokio::test]
+    async fn wake_lineage_lives_and_dies_with_the_woken_turn() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        let (_tmp, kernel) = p1_kernel("openfang-308-lineage");
+        let x: AgentId = AgentId(uuid::Uuid::new_v4());
+        let key = x.to_string();
+        let inbound = || Some(vec!["waker".to_string(), "callee".to_string()]);
+        let read =
+            |k: &OpenFangKernel| k.wake_lineage(&key).unwrap().map(|l| l.as_slice().to_vec());
+
+        assert_eq!(read(&kernel), None, "origin turn has no lineage");
+        assert!(kernel.wake_lineage("not-a-uuid").is_err());
+
+        let (mint, _debt) = p1_mint(false, "discord:a");
+        {
+            let _scope = WakeTurnScope::install(&kernel, x, mint);
+            assert_eq!(read(&kernel), inbound());
+        }
+        assert_eq!(read(&kernel), None, "lineage outlived the turn");
+
+        let (mint, _debt) = p1_mint(true, "discord:r");
+        {
+            let _scope = WakeTurnScope::install(&kernel, x, mint);
+            assert_eq!(read(&kernel), None, "reply-woken turn publishes no lineage");
+        }
+
+        let (mint, _debt) = p1_mint(false, "discord:b");
+        let k = kernel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let turn = tokio::spawn(async move {
+            let _scope = WakeTurnScope::install(&k, x, mint);
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        });
+        rx.await.expect("scope installed");
+        // Read from THIS task, not the turn's: the bridge-IPC condition.
+        assert_eq!(read(&kernel), inbound());
+        turn.abort();
+        let _ = turn.await;
+        assert_eq!(read(&kernel), None, "lineage outlived an aborted turn");
 
         kernel.shutdown();
     }

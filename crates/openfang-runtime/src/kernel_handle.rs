@@ -544,6 +544,20 @@ pub trait KernelHandle: Send + Sync {
         None
     }
 
+    /// ANAI-308: the inbound lineage of the origination wake that is live for
+    /// this agent right now, so a nested `agent_send_async` made over the
+    /// bridge extends the real chain (cycle, depth and tree budget all key on
+    /// it). `Ok(None)` on an origin turn, a reply-woken turn, or once the
+    /// woken turn has ended. `Err` when the id can't be looked up at all; the
+    /// caller must refuse rather than start a fresh chain.
+    fn wake_lineage(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<openfang_types::wake::WakeLineage>, String> {
+        let _ = agent_id;
+        Ok(None)
+    }
+
     /// ANAI-125: resolve `agent_name`'s channel binding into a `surface_to`
     /// route (`"<channel>:<recipient>"`) so an async wake that omits an
     /// explicit route can default to the ORIGINATOR's own home channel — the
