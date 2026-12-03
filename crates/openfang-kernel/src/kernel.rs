@@ -373,6 +373,12 @@ pub struct OpenFangKernel {
     /// A registry rather than a task-local because bridge tool calls run on
     /// another task.
     wake_routes: dashmap::DashMap<AgentId, String>,
+    /// ANAI-307 P0: the inbound wake's `chain_id` for each agent's current
+    /// woken turn, so a nested `agent_send_async` joins the same chain. Same
+    /// lifecycle and reasons as `wake_routes`: set and cleared by
+    /// `WakeTurnScope`, a registry because bridge tool calls run on another
+    /// task. Set for reply-woken turns too.
+    wake_chains: dashmap::DashMap<AgentId, String>,
     /// Per-agent stash of the active run's [`ApprovalOrigin`] (Piece 3, ANAI-82).
     /// The bridge-IPC tool-call path runs on a separate task with no handle to
     /// the run's origin stack, so it resolves a push target by looking up the
@@ -957,8 +963,32 @@ struct WakeMint {
     sender: String,
     task_id: String,
     surface_to: Option<String>,
+    /// ANAI-307 P0: the inbound wake's ids, baked into the reply-right and
+    /// (chain only) published in `wake_chains`.
+    chain_id: Option<String>,
+    thread_id: Option<String>,
     /// Set when the scope ends: `true` if the reply-right was never consumed.
     debt: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// ANAI-307 P0: the audit-line suffix naming a wake's chain, thread and leg.
+/// Empty for a payload from before the ids existed.
+fn wake_id_suffix(env: &openfang_types::wake::WakeEnvelope) -> String {
+    let mut s = String::new();
+    if let Some(chain) = env.chain_id.as_deref() {
+        s.push_str(&format!(" chain_id={chain}"));
+    }
+    if let Some(thread) = env.thread_id.as_deref() {
+        s.push_str(&format!(" thread_id={thread}"));
+    }
+    if !s.is_empty() {
+        s.push_str(if env.is_reply {
+            " leg=reply"
+        } else {
+            " leg=request"
+        });
+    }
+    s
 }
 
 /// Holds a woken turn's reply-right and route for exactly as long as the turn
@@ -988,8 +1018,17 @@ impl<'k> WakeTurnScope<'k> {
                     mint.sender,
                     mint.task_id,
                     mint.surface_to.clone(),
-                ),
+                )
+                .with_ids(mint.chain_id.clone(), mint.thread_id.clone()),
             );
+        }
+        match mint.chain_id {
+            Some(chain) => {
+                kernel.wake_chains.insert(agent, chain);
+            }
+            None => {
+                kernel.wake_chains.remove(&agent);
+            }
         }
         match mint.surface_to {
             Some(route) => {
@@ -1011,6 +1050,7 @@ impl Drop for WakeTurnScope<'_> {
     fn drop(&mut self) {
         let unconsumed = self.kernel.reply_rights.remove(&self.agent).is_some();
         self.kernel.wake_routes.remove(&self.agent);
+        self.kernel.wake_chains.remove(&self.agent);
         self.debt
             .store(unconsumed, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1767,6 +1807,7 @@ impl OpenFangKernel {
             wake_turn_locks: dashmap::DashMap::new(),
             reply_rights: dashmap::DashMap::new(),
             wake_routes: dashmap::DashMap::new(),
+            wake_chains: dashmap::DashMap::new(),
             active_run_origins: dashmap::DashMap::new(),
             approval_prompt_coords: dashmap::DashMap::new(),
             self_handle: OnceLock::new(),
@@ -7379,6 +7420,8 @@ impl OpenFangKernel {
                 sender: envelope.sender.clone(),
                 task_id: task_id.clone(),
                 surface_to: envelope.surface_to.clone(),
+                chain_id: envelope.chain_id.clone(),
+                thread_id: envelope.thread_id.clone(),
                 debt: debt.clone(),
             }),
         );
@@ -7773,6 +7816,10 @@ impl OpenFangKernel {
             // leg-4 turn itself.
             timeout_secs: None,
             requested_timeout_secs: None,
+            // ANAI-307 P0: a stand-in reply still belongs to the request's
+            // trace, so a failure is as findable as an answer.
+            chain_id: envelope.chain_id.clone(),
+            thread_id: envelope.thread_id.clone(),
         };
 
         let payload = match reply.to_payload() {
@@ -11847,6 +11894,11 @@ impl KernelHandle for OpenFangKernel {
         self.wake_routes.get(&id).map(|r| r.clone())
     }
 
+    fn wake_chain_id(&self, agent_id: &str) -> Option<String> {
+        let id: AgentId = agent_id.parse().ok()?;
+        self.wake_chains.get(&id).map(|c| c.clone())
+    }
+
     /// ANAI-125: expose the originator's own channel binding as a `surface_to`
     /// route so `agent_send_async` can default the surfacing route to the
     /// caller's home channel. `agent_name`-keyed to match the binding table;
@@ -12899,11 +12951,20 @@ impl KernelHandle for OpenFangKernel {
         // task_id, which the wake-consumer re-observes at completion, so the two
         // legs join on one id. Recorded here at the kernel enqueue boundary
         // because the runtime producer holds no audit_log by design.
+        //
+        // ANAI-307 P0: also record the chain and thread ids from the payload.
+        // Every request and every reply (synthesized ones too) is enqueued
+        // here, so searching the audit log for one chain_id lists the whole
+        // chain; completion lines join back on correlation_id. A payload that
+        // fails to decode or predates the ids just gets no suffix.
+        let ids = openfang_types::wake::WakeEnvelope::from_payload(payload)
+            .map(|env| wake_id_suffix(&env))
+            .unwrap_or_default();
         self.audit_log.record(
             created_by.unwrap_or("unknown").to_string(),
             openfang_runtime::audit::AuditAction::AgentSendAsync,
             format!(
-                "enqueue target={} correlation_id={id}",
+                "enqueue target={} correlation_id={id}{ids}",
                 assigned_to.unwrap_or("?")
             ),
             "enqueued",
@@ -17061,6 +17122,8 @@ system_prompt = "You are a test agent."
                 sender: "waker".into(),
                 task_id: "corr-p1".into(),
                 surface_to: Some(route.into()),
+                chain_id: Some("chain-p1".into()),
+                thread_id: Some("thread-p1".into()),
                 debt: debt.clone(),
             },
             debt,
@@ -17120,6 +17183,10 @@ system_prompt = "You are a test agent."
             "route outlived the turn"
         );
         assert!(
+            kernel.wake_chains.get(&x).is_none(),
+            "chain id outlived the turn"
+        );
+        assert!(
             kernel.reply_rights.get(&x).is_none(),
             "right outlived the turn"
         );
@@ -17146,9 +17213,19 @@ system_prompt = "You are a test agent."
                 kernel.wake_routes.get(&x).map(|r| r.clone()).as_deref(),
                 Some("discord:a")
             );
-            assert!(kernel.reply_rights.remove(&x).is_some(), "right minted");
+            // ANAI-307 P0: the chain id is published for nested sends, and
+            // the right carries both ids so the reply joins the trace.
+            assert_eq!(
+                kernel.wake_chains.get(&x).map(|c| c.clone()).as_deref(),
+                Some("chain-p1")
+            );
+            let right = kernel.reply_rights.remove(&x).map(|(_, r)| r);
+            let right = right.expect("right minted");
+            assert_eq!(right.chain_id(), Some("chain-p1"));
+            assert_eq!(right.thread_id(), Some("thread-p1"));
         }
         assert!(kernel.wake_routes.get(&x).is_none());
+        assert!(kernel.wake_chains.get(&x).is_none());
         assert!(!debt.load(std::sync::atomic::Ordering::SeqCst));
 
         // Origination wake, callee never answers: debt outstanding.
@@ -17170,9 +17247,56 @@ system_prompt = "You are a test agent."
                 "reply wakes stay terminal"
             );
             assert!(kernel.wake_routes.get(&x).is_some());
+            assert!(
+                kernel.wake_chains.get(&x).is_some(),
+                "a reply-woken turn still belongs to its chain"
+            );
         }
         assert!(kernel.wake_routes.get(&x).is_none());
         assert!(!debt.load(std::sync::atomic::Ordering::SeqCst));
+
+        kernel.shutdown();
+    }
+
+    /// ANAI-307 P0: `wake_chain_id` reads only the live woken turn. It is
+    /// `None` before any wake (origin turn), `None` after the turn ends, and
+    /// `None` after a turn that was aborted mid-flight (the ANAI-201 deadline
+    /// drops the future the same way), so a later origin turn can't inherit a
+    /// stale chain.
+    #[tokio::test]
+    async fn wake_chain_id_is_cleared_after_turn_end_and_abort() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        let (_tmp, kernel) = p1_kernel("openfang-p0-chain-clear");
+        let x: AgentId = AgentId(uuid::Uuid::new_v4());
+        let key = x.to_string();
+
+        assert_eq!(kernel.wake_chain_id(&key), None, "origin turn has no chain");
+
+        let (mint, _debt) = p1_mint(false, "discord:a");
+        {
+            let _scope = WakeTurnScope::install(&kernel, x, mint);
+            assert_eq!(kernel.wake_chain_id(&key).as_deref(), Some("chain-p1"));
+        }
+        assert_eq!(kernel.wake_chain_id(&key), None, "chain outlived the turn");
+
+        // Aborted turn: the scope lives inside a task that is cancelled.
+        let (mint, _debt) = p1_mint(false, "discord:b");
+        let k = kernel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let turn = tokio::spawn(async move {
+            let _scope = WakeTurnScope::install(&k, x, mint);
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        });
+        rx.await.expect("scope installed");
+        assert_eq!(kernel.wake_chain_id(&key).as_deref(), Some("chain-p1"));
+        turn.abort();
+        let _ = turn.await;
+        assert_eq!(
+            kernel.wake_chain_id(&key),
+            None,
+            "chain outlived an aborted turn"
+        );
 
         kernel.shutdown();
     }
@@ -17297,6 +17421,8 @@ system_prompt = "You are a test agent."
             // abort path this same dispatcher now enforces.
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
 
         kernel
@@ -17385,6 +17511,8 @@ system_prompt = "You are a test agent."
             reply_kind: Default::default(),
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         }
     }
 
@@ -17554,6 +17682,8 @@ system_prompt = "You are a test agent."
             // abort path this same dispatcher now enforces.
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
 
         kernel
@@ -17600,6 +17730,8 @@ system_prompt = "You are a test agent."
             reply_kind: openfang_types::wake::ReplyKind::Explicit,
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
 
         kernel
@@ -17644,6 +17776,8 @@ system_prompt = "You are a test agent."
             // abort path this same dispatcher now enforces.
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
 
         kernel
@@ -17703,6 +17837,8 @@ system_prompt = "You are a test agent."
             // abort path this same dispatcher now enforces.
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: Some("chain-198".into()),
+            thread_id: Some("thread-198".into()),
         }
     }
 
@@ -17775,8 +17911,25 @@ system_prompt = "You are a test agent."
             "an auto-close inherits the inbound surfacing route"
         );
         assert_eq!(reply.lineage.depth(), 1);
+        // ANAI-307 P0: a stand-in reply stays in the request's trace.
+        assert_eq!(reply.chain_id.as_deref(), Some("chain-198"));
+        assert_eq!(reply.thread_id.as_deref(), Some("thread-198"));
 
         kernel.shutdown();
+    }
+
+    #[test]
+    fn wake_id_suffix_names_chain_thread_and_leg_and_is_empty_for_old_payloads() {
+        let mut env = anai198_envelope("s", "t");
+        assert_eq!(
+            wake_id_suffix(&env),
+            " chain_id=chain-198 thread_id=thread-198 leg=request"
+        );
+        env.is_reply = true;
+        assert!(wake_id_suffix(&env).ends_with(" leg=reply"));
+        env.chain_id = None;
+        env.thread_id = None;
+        assert_eq!(wake_id_suffix(&env), "");
     }
 
     /// The other half of the contract: a callee that DID call

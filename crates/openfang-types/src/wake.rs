@@ -302,6 +302,26 @@ pub struct WakeEnvelope {
     /// exist to be tuned from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_timeout_secs: Option<u64>,
+    /// ANAI-307 P0: id of the whole conversation this wake belongs to.
+    ///
+    /// Minted once, when an agent with no inbound chain (a channel, cron or
+    /// API turn) sends its first `agent_send_async`. Every later wake in that
+    /// tree inherits it: nested sends copy it from the woken turn, and replies
+    /// (explicit or kernel-synthesized) copy it from the request they answer.
+    /// So one search on this id returns every request and reply in the chain.
+    ///
+    /// A label for tracing, never an authority: no check may grant or refuse
+    /// anything on its value. `None` means the payload predates ANAI-307.
+    /// Omitted on the wire when absent, so older payloads decode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_id: Option<String>,
+    /// ANAI-307 P0: id of one request-and-reply exchange between two agents.
+    ///
+    /// Minted fresh by every `agent_send_async`; the reply to that request
+    /// (explicit or synthesized) carries the same value back. Same rules as
+    /// [`Self::chain_id`]: tracing only, absent on older payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 impl WakeEnvelope {
@@ -528,6 +548,8 @@ mod tests {
             reply_kind: ReplyKind::default(),
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
         let payload = env.to_payload().unwrap();
         let back = WakeEnvelope::from_payload(&payload).unwrap();
@@ -557,6 +579,8 @@ mod tests {
             reply_kind: ReplyKind::default(),
             timeout_secs: None,
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
         let json = serde_json::to_string(&env).unwrap();
         // origin is skipped on the wire when absent...
@@ -622,6 +646,8 @@ mod tests {
             reply_kind: ReplyKind::default(),
             timeout_secs: None,
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         };
         let json = serde_json::to_string(&env).unwrap();
         assert!(
@@ -661,6 +687,8 @@ mod tests {
                 reply_kind: kind,
                 timeout_secs: None,
                 requested_timeout_secs: None,
+                chain_id: None,
+                thread_id: None,
             };
             let json = serde_json::to_string(&env).unwrap();
             assert!(
@@ -720,6 +748,8 @@ mod tests {
             reply_kind: ReplyKind::default(),
             timeout_secs: Some(123),
             requested_timeout_secs: Some(7),
+            chain_id: None,
+            thread_id: None,
         };
         assert_ne!(123, crate::async_reply::DEFAULT_TIMEOUT_SECS);
         assert_eq!(env.timeout(), std::time::Duration::from_secs(123));
@@ -745,6 +775,8 @@ mod tests {
             reply_kind: ReplyKind::default(),
             timeout_secs: Some(90),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         }
     }
 
@@ -851,5 +883,37 @@ mod tests {
         env.timeout_secs = None;
         let secs = env.timeout().as_secs();
         assert!(env.turn_prompt("corr-1").contains(&format!("{secs}s")));
+    }
+
+    /// ANAI-307 P0: a wake already sitting in the queue when the daemon
+    /// upgrades has no id fields. It must still decode, with both ids `None`.
+    /// The JSON is written out by hand in the exact shape a pre-307 daemon
+    /// stored, so this test cannot drift with the struct.
+    #[test]
+    fn a_pre_anai_307_payload_without_ids_still_decodes() {
+        let legacy = br#"{"target":"callee","sender":"caller","message":"hi",
+            "lineage":{"agents":["caller","callee"]},"trigger":"agent_call",
+            "surface_to":"discord:123","timeout_secs":900}"#;
+        let env = WakeEnvelope::from_payload(legacy).expect("legacy payload decodes");
+        assert_eq!(env.chain_id, None);
+        assert_eq!(env.thread_id, None);
+        assert_eq!(env.target, "callee");
+        assert_eq!(env.surface_to.as_deref(), Some("discord:123"));
+        assert_eq!(env.timeout_secs, Some(900));
+        // Re-encoding keeps the ids off the wire.
+        let json = String::from_utf8(env.to_payload().unwrap()).unwrap();
+        assert!(!json.contains("chain_id"), "{json}");
+        assert!(!json.contains("thread_id"), "{json}");
+    }
+
+    #[test]
+    fn chain_and_thread_ids_round_trip() {
+        let mut env = origination("traced");
+        env.chain_id = Some("chain-1".into());
+        env.thread_id = Some("thread-1".into());
+        let back = WakeEnvelope::from_payload(&env.to_payload().unwrap()).unwrap();
+        assert_eq!(back.chain_id.as_deref(), Some("chain-1"));
+        assert_eq!(back.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(back, env);
     }
 }

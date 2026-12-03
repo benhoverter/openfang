@@ -534,6 +534,16 @@ pub trait KernelHandle: Send + Sync {
         None
     }
 
+    /// ANAI-307 P0: the chain id of the woken turn that is live for this
+    /// agent right now, so a nested `agent_send_async` joins the same chain.
+    /// `None` on an origin turn, or once the woken turn has ended for any
+    /// reason (answered, timed out, aborted). A registry read rather than a
+    /// task-local because bridge tool calls run on another task.
+    fn wake_chain_id(&self, agent_id: &str) -> Option<String> {
+        let _ = agent_id;
+        None
+    }
+
     /// ANAI-125: resolve `agent_name`'s channel binding into a `surface_to`
     /// route (`"<channel>:<recipient>"`) so an async wake that omits an
     /// explicit route can default to the ORIGINATOR's own home channel — the

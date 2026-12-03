@@ -5148,6 +5148,15 @@ async fn tool_agent_send_async(
         ));
     }
 
+    // ANAI-307 P0: inherit the woken turn's chain id, or start a new chain on
+    // an origin turn (channel / cron / API). Read through the kernel handle,
+    // not a task-local, so subprocess agents inherit it too. Every send is a
+    // new exchange, so the thread id is always fresh.
+    let chain_id = kh
+        .wake_chain_id(sender)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let thread_id = uuid::Uuid::new_v4().to_string();
+
     let envelope = WakeEnvelope {
         target: target.clone(),
         sender: sender.to_string(),
@@ -5171,6 +5180,8 @@ async fn tool_agent_send_async(
         // ANAI-201: the clamped deadline rides the durable payload; see above.
         timeout_secs: Some(timeout_secs),
         requested_timeout_secs,
+        chain_id: Some(chain_id.clone()),
+        thread_id: Some(thread_id.clone()),
     };
 
     if let Some(route) = surface_to.as_deref() {
@@ -5194,6 +5205,15 @@ async fn tool_agent_send_async(
     let task_id = kh
         .wake_post(&title, message, Some(&target), Some(sender), &payload)
         .await?;
+
+    info!(
+        target = %target,
+        sender = %sender,
+        task_id = %task_id,
+        chain_id = %chain_id,
+        thread_id = %thread_id,
+        "agent_send_async: wake queued (ANAI-307)"
+    );
 
     // ANAI-147: report the queue this wake just joined. "Queued" alone reads as
     // "will run", but a caller at its per-caller in-flight cap has its wake sit
@@ -5355,6 +5375,10 @@ async fn tool_agent_reply_async(
         // `in_progress` until the far coarser stale-wake reaper notices.
         timeout_secs: None,
         requested_timeout_secs: None,
+        // ANAI-307 P0: the reply joins the request's trace. Copied from the
+        // token, so the callee cannot choose or forge them.
+        chain_id: right.chain_id().map(str::to_string),
+        thread_id: right.thread_id().map(str::to_string),
     };
 
     debug!(
@@ -5362,6 +5386,8 @@ async fn tool_agent_reply_async(
         sender = %sender,
         surface_to = surface_to.as_deref().unwrap_or("<none>"),
         correlation = right.correlation(),
+        chain_id = right.chain_id().unwrap_or("<none>"),
+        thread_id = right.thread_id().unwrap_or("<none>"),
         "agent_reply_async: queuing terminal reply (ANAI-122/123)"
     );
 
@@ -9666,6 +9692,97 @@ mod tests {
         assert_eq!(env.surface_to.as_deref(), Some("discord:111"));
     }
 
+    // --- ANAI-307 P0: chain and thread ids ---
+
+    fn sent_envelope(fake: &FakeKernelHandle, i: usize) -> openfang_types::wake::WakeEnvelope {
+        openfang_types::wake::WakeEnvelope::from_payload(&fake.wake_payloads.lock().unwrap()[i])
+            .unwrap()
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn an_origin_send_starts_a_chain_and_each_send_gets_its_own_thread() {
+        let _guard = WAKE_EMIT_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reset_wake_emit_window();
+        let fake = Arc::new(
+            FakeKernelHandle::new()
+                .with_opaque_agent("ci-a")
+                .with_opaque_agent("ci-b")
+                .with_opaque_agent("ci-c"),
+        );
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        for target in ["ci-b", "ci-c"] {
+            let input = serde_json::json!({"agent_id": target, "message": "go"});
+            tool_agent_send_async(&input, Some(&handle), Some("ci-a"))
+                .await
+                .unwrap();
+        }
+        let (one, two) = (sent_envelope(&fake, 0), sent_envelope(&fake, 1));
+        assert!(one.chain_id.is_some() && one.thread_id.is_some());
+        assert!(two.chain_id.is_some() && two.thread_id.is_some());
+        // Two origin-turn sends with no inbound chain are two separate chains.
+        assert_ne!(one.chain_id, two.chain_id);
+        assert_ne!(one.thread_id, two.thread_id);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_nested_send_inherits_the_inbound_chain_with_a_new_thread() {
+        let _guard = WAKE_EMIT_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        reset_wake_emit_window();
+        let fake = FakeKernelHandle::new()
+            .with_opaque_agent("ci-b")
+            .with_opaque_agent("ci-c");
+        fake.wake_chains
+            .lock()
+            .unwrap()
+            .insert("ci-b".into(), "chain-inbound".into());
+        let fake = Arc::new(fake);
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        let input = serde_json::json!({"agent_id": "ci-c", "message": "go"});
+        tool_agent_send_async(&input, Some(&handle), Some("ci-b"))
+            .await
+            .unwrap();
+        let env = sent_envelope(&fake, 0);
+        assert_eq!(env.chain_id.as_deref(), Some("chain-inbound"));
+        assert!(env.thread_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_the_ids_from_its_token_not_from_the_callee() {
+        let fake = Arc::new(
+            FakeKernelHandle::new().with_reply_right(
+                "ci-callee",
+                ReplyRight::new("ci-origin", "corr-ci", None)
+                    .with_ids(Some("chain-x".into()), Some("thread-x".into())),
+            ),
+        );
+        // A chain id published for the callee's turn must not override the
+        // token: the reply belongs to the thread it answers.
+        fake.wake_chains
+            .lock()
+            .unwrap()
+            .insert("ci-callee".into(), "chain-other".into());
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        // Extra input keys are ignored; the callee cannot pick ids.
+        let input = serde_json::json!({
+            "message": "answer",
+            "chain_id": "forged",
+            "thread_id": "forged",
+        });
+        tool_agent_reply_async(&input, Some(&handle), Some("ci-callee"))
+            .await
+            .unwrap();
+        let env = sent_envelope(&fake, 0);
+        assert!(env.is_reply);
+        assert_eq!(env.chain_id.as_deref(), Some("chain-x"));
+        assert_eq!(env.thread_id.as_deref(), Some("thread-x"));
+    }
+
     // Reaches the process-global emit window, so it must serialize against the
     // tests that deliberately saturate it — otherwise a satisfied pre-flight
     // fails on the CEILING error and reads as a pre-flight bug. Held across the
@@ -11158,6 +11275,8 @@ mod tests {
         // every wake payload enqueued.
         own_routes: std::sync::Mutex<std::collections::HashMap<String, String>>,
         wake_routes: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        // ANAI-307 P0: per-agent inbound chain id.
+        wake_chains: std::sync::Mutex<std::collections::HashMap<String, String>>,
         channel_sends: std::sync::Mutex<Vec<(String, String, String)>>,
         wake_payloads: std::sync::Mutex<Vec<Vec<u8>>>,
     }
@@ -11205,6 +11324,7 @@ mod tests {
                 no_approval: std::sync::atomic::AtomicBool::new(false),
                 own_routes: std::sync::Mutex::new(std::collections::HashMap::new()),
                 wake_routes: std::sync::Mutex::new(std::collections::HashMap::new()),
+                wake_chains: std::sync::Mutex::new(std::collections::HashMap::new()),
                 channel_sends: std::sync::Mutex::new(Vec::new()),
                 wake_payloads: std::sync::Mutex::new(Vec::new()),
             }
@@ -13371,6 +13491,9 @@ mod tests {
         }
         fn wake_route(&self, agent_id: &str) -> Option<String> {
             self.wake_routes.lock().unwrap().get(agent_id).cloned()
+        }
+        fn wake_chain_id(&self, agent_id: &str) -> Option<String> {
+            self.wake_chains.lock().unwrap().get(agent_id).cloned()
         }
         async fn get_channel_default_recipient(&self, channel: &str) -> Option<String> {
             (channel == "discord").then(|| "config-default".to_string())
@@ -16339,6 +16462,11 @@ pub struct ReplyRight {
     /// leg-4 turn then auto-posts there. `None` when the origin dispatched with
     /// no `surface_to`.
     surface_to: Option<String>,
+    /// ANAI-307 P0: the inbound wake's chain and thread ids, copied onto the
+    /// reply so it lands in the same trace as the request. Labels only: they
+    /// never widen or narrow what the token authorizes.
+    chain_id: Option<String>,
+    thread_id: Option<String>,
 }
 
 impl ReplyRight {
@@ -16357,7 +16485,16 @@ impl ReplyRight {
             reply_to: reply_to.into(),
             correlation: correlation.into(),
             surface_to,
+            chain_id: None,
+            thread_id: None,
         }
+    }
+
+    /// ANAI-307 P0: attach the inbound wake's chain and thread ids.
+    pub fn with_ids(mut self, chain_id: Option<String>, thread_id: Option<String>) -> Self {
+        self.chain_id = chain_id;
+        self.thread_id = thread_id;
+        self
     }
 
     /// The single lawful reply target — the initiator that woke this turn.
@@ -16375,6 +16512,16 @@ impl ReplyRight {
     /// emits exactly one `channel_send(surface_to, ...)`.
     pub fn surface_to(&self) -> Option<&str> {
         self.surface_to.as_deref()
+    }
+
+    /// ANAI-307 P0: chain id of the request this right answers.
+    pub fn chain_id(&self) -> Option<&str> {
+        self.chain_id.as_deref()
+    }
+
+    /// ANAI-307 P0: thread id of the request this right answers.
+    pub fn thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref()
     }
 }
 

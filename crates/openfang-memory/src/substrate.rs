@@ -2934,6 +2934,8 @@ mod tests {
             reply_kind: Default::default(),
             timeout_secs: Some(600),
             requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
         }
     }
 
@@ -3414,6 +3416,8 @@ mod tests {
             // set — the exact failure clamp-at-send exists to prevent.
             timeout_secs: Some(1234),
             requested_timeout_secs: Some(9),
+            chain_id: None,
+            thread_id: None,
         };
 
         // --- Producer half: post the wake into a file-backed WAL substrate. ---
