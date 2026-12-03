@@ -379,6 +379,13 @@ pub struct OpenFangKernel {
     /// cleared by `WakeTurnScope`, a registry because bridge tool calls run on
     /// another task. Present for reply-woken turns too.
     wake_turns: dashmap::DashMap<AgentId, WakeTurnState>,
+    /// ANAI-308: sync `agent_send` depth of each agent whose turn is running
+    /// because another agent called it synchronously. The runtime's
+    /// `AGENT_CALL_DEPTH` task-local never reaches a subprocess agent's tool
+    /// call (it arrives on the bridge-IPC task), so without this a Claude Code
+    /// callee restarted the count at 0 on every hop. Set and cleared by
+    /// `SyncCallScope`, inside the callee's `agent_msg_locks` span only.
+    sync_call_depths: dashmap::DashMap<AgentId, u32>,
     /// Per-agent stash of the active run's [`ApprovalOrigin`] (Piece 3, ANAI-82).
     /// The bridge-IPC tool-call path runs on a separate task with no handle to
     /// the run's origin stack, so it resolves a push target by looking up the
@@ -1085,6 +1092,28 @@ impl Drop for WakeTurnScope<'_> {
         self.kernel.wake_turns.remove(&self.agent);
         self.debt
             .store(unconsumed, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Publishes a sync-called turn's depth in `sync_call_depths` for exactly as
+/// long as the callee owns `agent_msg_locks` (same reasoning as
+/// [`WakeTurnScope`]: earlier would leak the depth into another turn).
+struct SyncCallScope<'k> {
+    kernel: &'k OpenFangKernel,
+    agent: AgentId,
+}
+
+impl<'k> SyncCallScope<'k> {
+    /// Caller must hold `agent_msg_locks` for `agent`.
+    fn install(kernel: &'k OpenFangKernel, agent: AgentId, depth: u32) -> Self {
+        kernel.sync_call_depths.insert(agent, depth);
+        Self { kernel, agent }
+    }
+}
+
+impl Drop for SyncCallScope<'_> {
+    fn drop(&mut self) {
+        self.kernel.sync_call_depths.remove(&self.agent);
     }
 }
 
@@ -1840,6 +1869,7 @@ impl OpenFangKernel {
             reply_rights: dashmap::DashMap::new(),
             wake_routes: dashmap::DashMap::new(),
             wake_turns: dashmap::DashMap::new(),
+            sync_call_depths: dashmap::DashMap::new(),
             active_run_origins: dashmap::DashMap::new(),
             approval_prompt_coords: dashmap::DashMap::new(),
             self_handle: OnceLock::new(),
@@ -2862,12 +2892,14 @@ impl OpenFangKernel {
             turn_policy,
             trigger,
             None,
+            None,
         )
         .await
     }
 
     /// [`Self::send_message_with_handle_and_blocks`] plus an optional wake
-    /// mint, installed only after the turn lock is held (see [`WakeTurnScope`]).
+    /// mint or sync-call depth, installed only after the turn lock is held
+    /// (see [`WakeTurnScope`], [`SyncCallScope`]).
     #[allow(clippy::too_many_arguments)]
     async fn send_message_turn(
         &self,
@@ -2881,6 +2913,7 @@ impl OpenFangKernel {
         turn_policy: TurnPolicy,
         trigger: TurnTrigger,
         wake: Option<WakeMint>,
+        sync_depth: Option<u32>,
     ) -> KernelResult<AgentLoopResult> {
         // Acquire per-agent lock to serialize concurrent messages for the same agent.
         // This prevents session corruption when multiple messages arrive in quick
@@ -2895,6 +2928,7 @@ impl OpenFangKernel {
         // After `_guard`, so it drops (and clears the registries) before the
         // lock is released.
         let _wake_scope = wake.map(|w| WakeTurnScope::install(self, agent_id, w));
+        let _sync_scope = sync_depth.map(|d| SyncCallScope::install(self, agent_id, d));
 
         // Enforce quota before running the agent loop
         self.scheduler
@@ -7457,6 +7491,7 @@ impl OpenFangKernel {
                 lineage: envelope.lineage.clone(),
                 debt: debt.clone(),
             }),
+            None,
         );
         // ANAI-110: scope the inbound wake lineage into task-local context for
         // the whole woken turn, so a nested `agent_send_async` extends the REAL
@@ -12063,14 +12098,31 @@ impl KernelHandle for OpenFangKernel {
         sender_agent_id: Option<&str>,
     ) -> Result<String, String> {
         // Try UUID first, then fall back to name lookup
-        let id: AgentId = match agent_id.parse() {
-            Ok(id) => id,
-            Err(_) => self
-                .registry
-                .find_by_name(agent_id)
-                .map(|e| e.id)
-                .ok_or_else(|| format!("Agent not found: {agent_id}"))?,
+        let resolve = |s: &str| -> Option<AgentId> {
+            s.parse()
+                .ok()
+                .or_else(|| self.registry.find_by_name(s).map(|e| e.id))
         };
+        let id = resolve(agent_id).ok_or_else(|| format!("Agent not found: {agent_id}"))?;
+        // ANAI-308: the caller's sync depth comes from the kernel, not the
+        // runtime task-local, which a bridge tool call never sees. A named
+        // caller we can't resolve fails closed: a guessed 0 resets the bound.
+        let caller_depth = match sender_agent_id {
+            None => 0,
+            Some(s) => {
+                let caller = resolve(s).ok_or_else(|| {
+                    format!("Refusing agent_send: calling agent '{s}' is not registered.")
+                })?;
+                self.sync_call_depths.get(&caller).map(|d| *d).unwrap_or(0)
+            }
+        };
+        let max = openfang_runtime::tool_runner::MAX_AGENT_CALL_DEPTH;
+        if caller_depth >= max {
+            return Err(format!(
+                "Inter-agent call depth exceeded (max {max}). \
+                 A->B->C chain is too deep. Use the task queue instead."
+            ));
+        }
         // ANAI-84: inter-agent sends are agent-call-origin, not user-origin.
         let handle: Option<Arc<dyn KernelHandle>> = self
             .self_handle
@@ -12078,7 +12130,7 @@ impl KernelHandle for OpenFangKernel {
             .and_then(|w| w.upgrade())
             .map(|arc| arc as Arc<dyn KernelHandle>);
         let result = self
-            .send_message_with_handle_and_blocks(
+            .send_message_turn(
                 id,
                 message,
                 handle,
@@ -12089,6 +12141,8 @@ impl KernelHandle for OpenFangKernel {
                 None,
                 TurnPolicy::autonomous(),
                 TurnTrigger::AgentCall,
+                None,
+                Some(caller_depth + 1),
             )
             .await
             .map_err(|e| format!("Send failed: {e}"))?;
@@ -17223,6 +17277,7 @@ system_prompt = "You are a test agent."
                 TurnPolicy::woken(),
                 TurnTrigger::User,
                 Some(mint),
+                None,
             )
             .await
         });
@@ -17458,6 +17513,63 @@ system_prompt = "You are a test agent."
         assert_eq!(l.as_slice().to_vec(), hops);
 
         drop(_scope);
+        kernel.shutdown();
+    }
+
+    /// ANAI-308: sync `agent_send` depth is read from the kernel, so a caller
+    /// whose tool call arrives on the bridge task (no task-local) is still
+    /// bounded. The depth lives only while the called turn does, and a caller
+    /// the kernel can't resolve is refused rather than counted as depth 0.
+    #[tokio::test]
+    async fn sync_call_depth_is_kernel_tracked_and_fails_closed() {
+        use openfang_runtime::kernel_handle::KernelHandle;
+        use openfang_runtime::tool_runner::MAX_AGENT_CALL_DEPTH;
+        let (_tmp, kernel) = p1_kernel("openfang-308-sync-depth");
+        let caller = kernel
+            .spawn_agent(test_manifest("sync-caller", "c", vec![]))
+            .expect("caller spawns");
+        kernel
+            .spawn_agent(test_manifest("sync-target", "t", vec![]))
+            .expect("target spawns");
+        // Keyed exactly as the bridge passes the caller.
+        let sender = caller.to_string();
+
+        {
+            let _scope = SyncCallScope::install(&kernel, caller, MAX_AGENT_CALL_DEPTH);
+            let err = kernel
+                .send_to_agent_from("sync-target", "hi", Some(&sender))
+                .await
+                .expect_err("caller at max depth must be refused");
+            assert!(err.contains("depth exceeded"), "{err}");
+        }
+        assert!(
+            kernel.sync_call_depths.get(&caller).is_none(),
+            "depth outlived the called turn"
+        );
+
+        let k = kernel.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let turn = tokio::spawn(async move {
+            let _scope = SyncCallScope::install(&k, caller, 2);
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        });
+        rx.await.expect("scope installed");
+        // Read from THIS task, not the turn's: the bridge-IPC condition.
+        assert_eq!(kernel.sync_call_depths.get(&caller).map(|d| *d), Some(2));
+        turn.abort();
+        let _ = turn.await;
+        assert!(
+            kernel.sync_call_depths.get(&caller).is_none(),
+            "depth outlived an aborted turn"
+        );
+
+        let err = kernel
+            .send_to_agent_from("sync-target", "hi", Some("ghost-agent"))
+            .await
+            .expect_err("unknown caller must fail closed");
+        assert!(err.contains("not registered"), "{err}");
+
         kernel.shutdown();
     }
 

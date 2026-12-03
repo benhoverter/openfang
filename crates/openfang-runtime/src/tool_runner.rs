@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tracing::{debug, info, warn};
 
 /// Maximum inter-agent call depth to prevent infinite recursion (A->B->C->...).
-const MAX_AGENT_CALL_DEPTH: u32 = 5;
+pub const MAX_AGENT_CALL_DEPTH: u32 = 5;
 
 /// Tools whose invocation **must** be scoped to the calling agent's
 /// `workspace_root`. Canonical source of truth, consumed by both bridge
