@@ -93,6 +93,13 @@ fail()   { printf '%s  ✗ %s%s\n' "${C_RED}${C_BOLD}" "$1" "${C_RESET}"; }
 info()   { printf '%s    %s%s\n' "${C_DIM}" "$1" "${C_RESET}"; }
 
 daemon_line() { launchctl list | awk -v label="$DAEMON_LABEL" '$3 == label {print $0}' || true; }
+
+# Judge the restart from one `launchctl list` row: "<pid> <last-exit> <label>".
+# The second column is the job's LAST exit status, not the new process's.
+# `service restart` uses `kickstart -k`, which SIGKILLs the old process, so a
+# healthy restart reads "-9" there. Only a missing PID means the daemon is down.
+daemon_is_running() { [[ "$1" =~ ^[0-9]+$ ]]; }
+
 rollback_hint() { info "Rollback: cp $BACKUP $BIN.tmp && mv -f $BIN.tmp $BIN && $BIN service restart --label $DAEMON_LABEL"; }
 
 # Install a binary by copy-to-temp + rename, never `cp` over the target.
@@ -441,10 +448,13 @@ else
   NEW_PID=$(echo "$NEW_STATUS" | awk '{print $1}')
   EXIT_STATUS=$(echo "$NEW_STATUS" | awk '{print $2}')
 
-  if [[ "$EXIT_STATUS" != "0" && "$EXIT_STATUS" != "-" ]]; then
-    fail "Daemon reports non-zero exit status: $EXIT_STATUS"
+  if ! daemon_is_running "$NEW_PID"; then
+    fail "Daemon not running after restart (last exit status: $EXIT_STATUS)."
     rollback_hint
     exit 6
+  fi
+  if [[ "$EXIT_STATUS" != "0" && "$EXIT_STATUS" != "-" ]]; then
+    info "Last exit status $EXIT_STATUS belongs to the old process (kickstart -k sends SIGKILL); new PID is running."
   fi
 
   if [[ -n "$OLD_PID" && "$OLD_PID" != "-" && "$NEW_PID" == "$OLD_PID" ]]; then
