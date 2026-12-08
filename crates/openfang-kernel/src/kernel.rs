@@ -990,6 +990,10 @@ struct WakeMint {
     lineage: openfang_types::wake::WakeLineage,
     /// Set when the scope ends: `true` if the reply-right was never consumed.
     debt: Arc<std::sync::atomic::AtomicBool>,
+    /// ANAI-307 P1: the woken turn found no channel for approval prompts (no
+    /// chain route, and the root has no home channel). Its approvals are
+    /// refused at once instead of waiting out a prompt no human can see.
+    approvals_unrouted: bool,
 }
 
 /// What a live woken turn publishes for its own nested sends (`wake_turns`).
@@ -999,7 +1003,18 @@ struct WakeTurnState {
     /// lineage, not this agent's, and the turn owes nobody, so a new send
     /// from it starts its own chain (the ANAI-307 rule).
     lineage: Option<openfang_types::wake::WakeLineage>,
+    /// ANAI-307 P1: see [`WakeMint::approvals_unrouted`]. Always `false` for a
+    /// sync-called turn, whose approvals keep their existing behaviour.
+    approvals_unrouted: bool,
 }
+
+/// ANAI-307 P1: what an approval in an unrouted woken turn gets back.
+const UNROUTED_APPROVAL_REFUSAL: &str =
+    "refused at once: this turn was woken by another agent and has no channel to show \
+     the approval prompt in (no chain route, and the chain's root agent has no home \
+     channel). No human saw the request, so this is NOT a denial. The operation was not \
+     performed. Say so in your reply so the agent that woke you can run it from a turn \
+     that has a channel.";
 
 /// ANAI-307 P0: the audit-line suffix naming a wake's chain, thread and leg.
 /// Empty for a payload from before the ids existed.
@@ -1068,6 +1083,7 @@ impl<'k> WakeTurnScope<'k> {
             WakeTurnState {
                 chain_id: mint.chain_id,
                 lineage: (!mint.is_reply).then_some(mint.lineage),
+                approvals_unrouted: mint.approvals_unrouted,
             },
         );
         match mint.surface_to {
@@ -1185,6 +1201,7 @@ impl OpenFangKernel {
             return Ok(WakeTurnState {
                 chain_id: None,
                 lineage: None,
+                approvals_unrouted: false,
             });
         };
         let key = caller.to_string();
@@ -1208,6 +1225,7 @@ impl OpenFangKernel {
         Ok(WakeTurnState {
             chain_id,
             lineage: Some(base.extended(callee.to_string())),
+            approvals_unrouted: false,
         })
     }
 
@@ -5941,6 +5959,39 @@ impl OpenFangKernel {
         best.match_rule.surface_route()
     }
 
+    /// ANAI-307 P1 (spec §7 A1): where a woken turn's approval prompts go.
+    ///
+    /// In order: the wake's own route (`surface_to`, the chain's origin
+    /// channel); else the chain root's home channel. A reply wake's lineage is
+    /// rooted at the replier, so for a reply wake the root is this agent, the
+    /// one whose request started the exchange. `None` means no human channel
+    /// exists, and the turn's approvals are refused at once.
+    fn woken_turn_approval_origin(
+        &self,
+        envelope: &openfang_types::wake::WakeEnvelope,
+    ) -> Option<openfang_types::approval::ApprovalOrigin> {
+        if let Some(origin) = envelope
+            .surface_to
+            .as_deref()
+            .and_then(approval_origin_from_route)
+        {
+            return Some(origin);
+        }
+        let root = if envelope.is_reply {
+            envelope.target.as_str()
+        } else {
+            envelope.lineage.root()?
+        };
+        // Lineage holds canonical agent ids; bindings are keyed by name.
+        let name = match root.parse::<AgentId>() {
+            Ok(id) => self.registry.get(id)?.name.clone(),
+            Err(_) => root.to_string(),
+        };
+        self.agent_channel_binding_route(&name)
+            .as_deref()
+            .and_then(approval_origin_from_route)
+    }
+
     /// Add a binding at runtime.
     pub fn add_binding(&self, binding: openfang_types::config::AgentBinding) {
         let mut bindings = self.bindings.lock().unwrap_or_else(|e| e.into_inner());
@@ -7539,8 +7590,13 @@ impl OpenFangKernel {
             .clone();
         let _wake_guard = wake_lock.lock().await;
 
-        // origin threading (audit finding #3) is a documented follow-up: a wake
-        // that raises an approval prompt has no inbound route yet, so pass None.
+        // ANAI-307 P1: the woken turn's approval prompts go to the chain's
+        // origin channel, else the root's home channel. Before this the turn
+        // passed origin None, so a prompt reached no channel and sat out its
+        // timeout unseen (kimiya-coder-design-b, 2026-12-07). With no channel
+        // at all, `WakeTurnState::approvals_unrouted` makes the prompt refuse
+        // at once instead.
+        let approval_origin = self.woken_turn_approval_origin(&envelope);
         //
         // ANAI-209 (failure class A): hand the woken turn its reply OBLIGATION,
         // not just its request. Every other leg of the guarantee is recovery
@@ -7565,7 +7621,7 @@ impl OpenFangKernel {
             None,
             Some(envelope.sender.clone()),
             None,
-            None,
+            approval_origin.clone(),
             // ANAI-118 step 2: the streaming loop now carries the phantom
             // guard, so a woken turn can finally take the combination the
             // overloaded bool could not express — stream (idle watchdog
@@ -7583,6 +7639,7 @@ impl OpenFangKernel {
                 thread_id: envelope.thread_id.clone(),
                 lineage: envelope.lineage.clone(),
                 debt: debt.clone(),
+                approvals_unrouted: approval_origin.is_none(),
             }),
             None,
         );
@@ -11486,6 +11543,23 @@ pub(crate) fn approval_push_target(
     })
 }
 
+/// ANAI-307 P1: turn a `"<channel>:<recipient>"` route (the `surface_to` /
+/// binding form) into an approval origin. Both halves must be non-empty, the
+/// same rule [`approval_push_target`] applies, so a malformed route yields
+/// `None` and never a broader destination.
+fn approval_origin_from_route(route: &str) -> Option<openfang_types::approval::ApprovalOrigin> {
+    let (channel, recipient) = route.split_once(':')?;
+    let (channel, recipient) = (channel.trim(), recipient.trim());
+    if channel.is_empty() || recipient.is_empty() {
+        return None;
+    }
+    Some(openfang_types::approval::ApprovalOrigin {
+        channel_type: channel.to_string(),
+        channel_id: Some(recipient.to_string()),
+        ..Default::default()
+    })
+}
+
 /// Render the body of an approval prompt: the part the operator actually reads
 /// to decide.
 ///
@@ -13643,6 +13717,32 @@ impl KernelHandle for OpenFangKernel {
             }
         }
 
+        // ANAI-307 P1: callers that pass no origin (the file_policy prompt
+        // tier always does) get the running turn's, so a woken turn's prompt
+        // still reaches its chain's channel.
+        let aid = agent_id
+            .parse::<AgentId>()
+            .ok()
+            .or_else(|| self.registry.find_by_name(agent_id).map(|e| e.id));
+        let origin = origin
+            .cloned()
+            .or_else(|| aid.and_then(|a| self.active_run_origins.get(&a).map(|o| o.clone())));
+        // A woken turn with no channel at all: refuse now. Waiting would only
+        // hold the turn for the full timeout behind a prompt nobody can see.
+        if origin.is_none()
+            && aid.is_some_and(|a| {
+                self.wake_turns
+                    .get(&a)
+                    .is_some_and(|t| t.approvals_unrouted)
+            })
+        {
+            warn!(
+                agent_id,
+                tool_name, "Approval refused at once: woken turn has no channel (ANAI-307 P1)"
+            );
+            return Err(format!("Approval {UNROUTED_APPROVAL_REFUSAL}"));
+        }
+
         let policy = self.approval_manager.policy();
         let req = TypedRequest {
             id: uuid::Uuid::new_v4(),
@@ -13653,7 +13753,7 @@ impl KernelHandle for OpenFangKernel {
             risk_level: crate::approval::ApprovalManager::classify_risk(tool_name),
             requested_at: chrono::Utc::now(),
             timeout_secs: policy.timeout_secs,
-            origin: origin.cloned(),
+            origin,
             cache_binary: cache_binary.map(str::to_string),
             // Verbatim, NOT truncated to 512 like action_summary: this is the
             // string the operator authorizes. The gate already bounds it to
@@ -17322,6 +17422,7 @@ system_prompt = "You are a test agent."
                     "callee".into(),
                 ]),
                 debt: debt.clone(),
+                approvals_unrouted: false,
             },
             debt,
         )
@@ -17456,6 +17557,162 @@ system_prompt = "You are a test agent."
         }
         assert!(kernel.wake_routes.get(&x).is_none());
         assert!(!debt.load(std::sync::atomic::Ordering::SeqCst));
+
+        kernel.shutdown();
+    }
+
+    // -----------------------------------------------------------------------
+    // ANAI-307 P1: a woken turn's approvals go to its chain's channel, or are
+    // refused at once when there is none
+    // -----------------------------------------------------------------------
+
+    fn p1_envelope(
+        is_reply: bool,
+        surface_to: Option<&str>,
+        root: &str,
+    ) -> openfang_types::wake::WakeEnvelope {
+        openfang_types::wake::WakeEnvelope {
+            target: "callee".into(),
+            sender: "waker".into(),
+            message: "m".into(),
+            lineage: openfang_types::wake::WakeLineage::from_agents(vec![
+                root.into(),
+                "callee".into(),
+            ]),
+            trigger: TurnTrigger::AgentCall,
+            origin: None,
+            is_reply,
+            surface_to: surface_to.map(str::to_string),
+            reply_kind: openfang_types::wake::ReplyKind::default(),
+            timeout_secs: None,
+            requested_timeout_secs: None,
+            chain_id: None,
+            thread_id: None,
+        }
+    }
+
+    fn p1_home(kernel: &OpenFangKernel, agent: &str, channel_id: &str) {
+        kernel.add_binding(openfang_types::config::AgentBinding {
+            agent: agent.into(),
+            match_rule: openfang_types::config::BindingMatchRule {
+                channel: Some("discord".into()),
+                channel_id: Some(channel_id.into()),
+                ..Default::default()
+            },
+        });
+    }
+
+    #[test]
+    fn approval_origin_from_route_needs_both_halves() {
+        let o = approval_origin_from_route("discord: 123 ").expect("well-formed route");
+        assert_eq!(o.channel_type, "discord");
+        assert_eq!(o.channel_id.as_deref(), Some("123"));
+        assert!(o.recipient.is_none() && o.thread_id.is_none());
+        for bad in ["discord", "discord:", ":123", " : ", ""] {
+            assert!(approval_origin_from_route(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    /// Order: the wake's own route, else the root's home channel (for a reply
+    /// wake, this agent's own), else nothing.
+    #[tokio::test]
+    async fn woken_turn_approval_origin_prefers_route_then_root_home() {
+        let (_tmp, kernel) = p1_kernel("openfang-307p1-origin");
+        p1_home(&kernel, "root-agent", "root-home");
+        p1_home(&kernel, "callee", "callee-home");
+
+        let routed = p1_envelope(false, Some("discord:chain-chan"), "root-agent");
+        let o = kernel.woken_turn_approval_origin(&routed).expect("routed");
+        assert_eq!(o.channel_id.as_deref(), Some("chain-chan"));
+
+        let unrouted = p1_envelope(false, None, "root-agent");
+        let o = kernel
+            .woken_turn_approval_origin(&unrouted)
+            .expect("root home");
+        assert_eq!(o.channel_id.as_deref(), Some("root-home"));
+
+        let reply = p1_envelope(true, None, "root-agent");
+        let o = kernel.woken_turn_approval_origin(&reply).expect("own home");
+        assert_eq!(o.channel_id.as_deref(), Some("callee-home"));
+
+        let homeless = p1_envelope(false, None, "no-binding-agent");
+        assert!(kernel.woken_turn_approval_origin(&homeless).is_none());
+
+        // A malformed route does not stop the fallback.
+        let bad_route = p1_envelope(false, Some("discord:"), "root-agent");
+        let o = kernel
+            .woken_turn_approval_origin(&bad_route)
+            .expect("fallback");
+        assert_eq!(o.channel_id.as_deref(), Some("root-home"));
+
+        kernel.shutdown();
+    }
+
+    /// No route: the approval is refused at once, before anything is queued,
+    /// instead of waiting out a prompt nobody can see.
+    #[tokio::test]
+    async fn unrouted_woken_turn_refuses_approval_at_once() {
+        let (_tmp, kernel) = p1_kernel("openfang-307p1-refuse");
+        let x: AgentId = AgentId(uuid::Uuid::new_v4());
+        let (mut mint, _debt) = p1_mint(false, "unused");
+        mint.surface_to = None;
+        mint.approvals_unrouted = true;
+        let scope = WakeTurnScope::install(&kernel, x, mint);
+
+        let started = std::time::Instant::now();
+        let err = kernel
+            .request_approval(&x.to_string(), "shell_exec", "ls", None, None, None, None)
+            .await
+            .expect_err("unrouted woken turn must refuse");
+        assert!(err.contains(UNROUTED_APPROVAL_REFUSAL), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(kernel.approval_manager.list_pending().len(), 0);
+        drop(scope);
+
+        kernel.shutdown();
+    }
+
+    /// Route present: the request carries the turn's origin (even when the
+    /// caller passed none, as the file_policy tier does), so the surfacer has
+    /// a push target in the chain's channel.
+    #[tokio::test]
+    async fn routed_woken_turn_posts_approval_to_its_origin() {
+        let (_tmp, kernel) = p1_kernel("openfang-307p1-route");
+        let x: AgentId = AgentId(uuid::Uuid::new_v4());
+        let (mint, _debt) = p1_mint(false, "discord:chain-chan");
+        let _scope = WakeTurnScope::install(&kernel, x, mint);
+        kernel.active_run_origins.insert(
+            x,
+            approval_origin_from_route("discord:chain-chan").expect("route"),
+        );
+
+        let mut events = kernel.approval_manager.subscribe();
+        let k = kernel.clone();
+        let pending = tokio::spawn(async move {
+            k.request_approval(&x.to_string(), "shell_exec", "ls", None, None, None, None)
+                .await
+        });
+        let req = loop {
+            if let crate::approval::ApprovalEvent::Submitted(r) = events.recv().await.unwrap() {
+                break r;
+            }
+        };
+        let target = approval_push_target(&req).expect("push target");
+        assert_eq!(target.channel_type, "discord");
+        assert_eq!(target.channel_id, "chain-chan");
+
+        kernel
+            .approval_manager
+            .resolve(
+                req.id,
+                openfang_types::approval::ApprovalDecision::Approved,
+                None,
+            )
+            .expect("resolves");
+        assert_eq!(
+            pending.await.unwrap(),
+            Ok(openfang_types::approval::ApprovalDecision::Approved)
+        );
 
         kernel.shutdown();
     }
@@ -17683,6 +17940,7 @@ system_prompt = "You are a test agent."
             turn: WakeTurnState {
                 chain_id: None,
                 lineage: None,
+                approvals_unrouted: false,
             },
         }
     }
