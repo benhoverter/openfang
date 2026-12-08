@@ -382,9 +382,11 @@ impl WakeEnvelope {
              and no later turn wakes you to finish. Do not reply with an acknowledgement \
              or a plan (\"starting now\", \"I'll send it when done\"): that spends your only \
              reply and '{sender}' never hears the result. If the request says \"no reply \
-             needed\" or \"reply when done\", that does not cancel the debt — finish the \
-             work this turn, then reply with what you did. If it cannot finish in the time \
-             you have, reply with what is done and what is left.\n\n\
+             needed\" or \"reply when done\", that does not cancel the debt. If you take \
+             the work on, finish it this turn, then reply with what you did. If you cannot \
+             or should not finish it (time, a decision a human must make, a refusal), \
+             reply with what is done, what is left, and why. Leave time to reply before \
+             the {secs}s deadline; a turn cut off at the deadline loses its answer.\n\n\
              `channel_send` does NOT discharge this: it posts to a human channel and \
              never reaches '{sender}'. Use it only if you also have something to say to \
              a human — it is never a substitute for the reply.\n\n\
@@ -861,6 +863,14 @@ mod tests {
         assert!(
             prompt.contains("does not cancel the debt"),
             "a 'no reply needed' request must not read as waiving the reply: {prompt}"
+        );
+        assert!(
+            prompt.contains("If you cannot or should not finish it"),
+            "the finish rule must carry its own exit for work that needs a human: {prompt}"
+        );
+        assert!(
+            prompt.contains("a turn cut off at the deadline loses its answer"),
+            "the turn must be told to leave time to reply: {prompt}"
         );
         let rule = prompt
             .find("does not cancel the debt")
