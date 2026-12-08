@@ -10231,16 +10231,22 @@ impl OpenFangKernel {
 
     /// Collect prompt context using the provided registry (which may include
     /// workspace skill overrides).
+    ///
+    /// An agent with no skill allowlist gets no skill bodies: it sees every
+    /// enabled skill through the one-line index (`build_skill_summary_from`)
+    /// and reads a body on demand with `skill_describe`. Concatenating every
+    /// body ran to ~225K chars against a 2K cap, so the model saw only the
+    /// opening of whichever skill sorted first.
     fn collect_prompt_context_from(
         registry: &openfang_skills::registry::SkillRegistry,
         skill_allowlist: &[String],
     ) -> String {
+        if skill_allowlist.is_empty() {
+            return String::new();
+        }
         let mut context_parts = Vec::new();
         for skill in registry.list() {
-            if skill.enabled
-                && (skill_allowlist.is_empty()
-                    || skill_allowlist.contains(&skill.manifest.skill.name))
-            {
+            if skill.enabled && skill_allowlist.contains(&skill.manifest.skill.name) {
                 if let Some(ref ctx) = skill.manifest.prompt_context {
                     if !ctx.is_empty() {
                         let is_bundled = matches!(
@@ -14174,6 +14180,64 @@ mod tests {
     use super::*;
     use openfang_types::config::ExecPolicy;
     use std::collections::HashMap;
+
+    /// Bundled skills with a non-empty prompt body, sorted by name.
+    fn bundled_registry() -> (tempfile::TempDir, openfang_skills::registry::SkillRegistry) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = openfang_skills::registry::SkillRegistry::new(dir.path().to_path_buf());
+        assert!(
+            reg.load_bundled() > 1,
+            "test needs at least two bundled skills"
+        );
+        (dir, reg)
+    }
+
+    fn skills_with_body(reg: &openfang_skills::registry::SkillRegistry) -> Vec<String> {
+        let mut names: Vec<String> = reg
+            .list()
+            .into_iter()
+            .filter(|s| {
+                s.manifest
+                    .prompt_context
+                    .as_deref()
+                    .is_some_and(|c| !c.is_empty())
+            })
+            .map(|s| s.manifest.skill.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// An agent with no skill allowlist gets no skill bodies, but its index
+    /// still lists every enabled skill.
+    #[test]
+    fn unlisted_agent_gets_index_but_no_skill_bodies() {
+        let (_dir, reg) = bundled_registry();
+        assert!(!skills_with_body(&reg).is_empty());
+
+        assert_eq!(OpenFangKernel::collect_prompt_context_from(&reg, &[]), "");
+
+        let index = OpenFangKernel::build_skill_summary_from(&reg, &[]);
+        assert!(index.contains(&format!("Available Skills ({})", reg.list().len())));
+        for skill in reg.list() {
+            assert!(index.contains(&format!("- {}:", skill.manifest.skill.name)));
+        }
+    }
+
+    /// An agent that lists skills keeps getting the bodies of exactly those.
+    #[test]
+    fn listed_agent_keeps_its_skill_bodies() {
+        let (_dir, reg) = bundled_registry();
+        let with_body = skills_with_body(&reg);
+        let wanted = with_body[0].clone();
+        let other = with_body.get(1).cloned();
+
+        let ctx = OpenFangKernel::collect_prompt_context_from(&reg, std::slice::from_ref(&wanted));
+        assert!(ctx.contains(&format!("--- Skill: {wanted} ---")));
+        if let Some(other) = other {
+            assert!(!ctx.contains(&format!("--- Skill: {other} ---")));
+        }
+    }
 
     /// ANAI-304: an identity file over the read ceiling is cut with a marker
     /// naming the file and the line its omitted text starts on, never silently.
