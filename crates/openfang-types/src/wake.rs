@@ -378,6 +378,13 @@ impl WakeEnvelope {
              You MUST end this turn by calling `agent_reply_async` with your answer. It \
              takes no target — the reply is routed back to '{sender}' automatically, and \
              it is available on this turn even if it is not in your usual tool list.\n\n\
+             Do the work first; the reply is your RESULT and goes last. It is one-shot, \
+             and no later turn wakes you to finish. Do not reply with an acknowledgement \
+             or a plan (\"starting now\", \"I'll send it when done\"): that spends your only \
+             reply and '{sender}' never hears the result. If the request says \"no reply \
+             needed\" or \"reply when done\", that does not cancel the debt — finish the \
+             work this turn, then reply with what you did. If it cannot finish in the time \
+             you have, reply with what is done and what is left.\n\n\
              `channel_send` does NOT discharge this: it posts to a human channel and \
              never reaches '{sender}'. Use it only if you also have something to say to \
              a human — it is never a substitute for the reply.\n\n\
@@ -834,6 +841,32 @@ mod tests {
         let directive = prompt.find("agent_reply_async").expect("directive present");
         let body = prompt.rfind("BODY").expect("body present");
         assert!(directive < body, "the obligation must lead: {prompt}");
+    }
+
+    /// Observed 2026-12-07/08: a callee spent its one-shot reply on "started,
+    /// I'll send the sha with the PR", then worked on with no way to report, and
+    /// the initiator never heard the result. Requests that said "no reply
+    /// needed" pushed callees toward exactly that acknowledgement.
+    #[test]
+    fn the_directive_rules_out_acknowledgement_replies() {
+        let prompt = origination("No reply needed until the PR is up.").turn_prompt("corr-1");
+        assert!(
+            prompt.contains("the reply is your RESULT and goes last"),
+            "the turn must be told the reply comes after the work: {prompt}"
+        );
+        assert!(
+            prompt.contains("no later turn wakes you to finish"),
+            "the turn must be told there is no second chance: {prompt}"
+        );
+        assert!(
+            prompt.contains("does not cancel the debt"),
+            "a 'no reply needed' request must not read as waiving the reply: {prompt}"
+        );
+        let rule = prompt
+            .find("does not cancel the debt")
+            .expect("rule present");
+        let body = prompt.rfind("No reply needed until").expect("body present");
+        assert!(rule < body, "the rule must lead the request body: {prompt}");
     }
 
     /// ANAI-262: the directive must rule OUT the wrong tool, not merely name the
