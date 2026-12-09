@@ -6013,10 +6013,17 @@ impl OpenFangKernel {
             build_reload_plan, should_apply_hot, validate_config_for_reload,
         };
 
-        // Read and parse config file (using load_config to process $include directives)
+        // Read and parse config file (includes, [api] migration and the GAP-012
+        // lenient passes). Use the checked loader, never `load_config`: its
+        // fall-back to `KernelConfig::default()` is right at first boot but
+        // wrong here, where a typo would diff the running config against
+        // defaults and hot-apply them (e.g. silently re-enable sync
+        // agent_send). A file that doesn't load leaves the running config as is.
         let config_path = self.config.home_dir.join("config.toml");
         let new_config = if config_path.exists() {
-            crate::config::load_config(Some(&config_path))
+            crate::config::load_config_checked(&config_path)
+                .map_err(|e| format!("Config file failed to load ({e}); running config unchanged"))?
+                .config
         } else {
             return Err("Config file not found".to_string());
         };
@@ -6101,7 +6108,13 @@ impl OpenFangKernel {
                 HotAction::UpdateAgentMessaging => {
                     let new = new_config.agent_messaging.sync_agent_send_enabled;
                     let old = openfang_types::agent_messaging::install(new);
-                    info!("Hot-reload: [agent_messaging] sync_agent_send_enabled {old} -> {new}");
+                    if old && !new {
+                        warn!("Hot-reload: [agent_messaging] sync_agent_send_enabled {old} -> {new}: sync agent_send is now OFF");
+                    } else {
+                        info!(
+                            "Hot-reload: [agent_messaging] sync_agent_send_enabled {old} -> {new}"
+                        );
+                    }
                 }
                 HotAction::ReloadFallbackProviders => {
                     info!(
@@ -15318,6 +15331,59 @@ mod tests {
         assert!(
             entry.manifest.tool_blocklist.is_empty(),
             "hand activation should not set a runtime blocklist by default"
+        );
+
+        kernel.shutdown();
+    }
+
+    /// GAP-012 / ANAI-307 F1: with sync agent_send switched off, a reload of a
+    /// config.toml that doesn't deserialize must fail and leave the running
+    /// config alone. Before the fix `reload_config` fell back to
+    /// `KernelConfig::default()` and hot-applied it, silently turning sync
+    /// agent_send back on.
+    ///
+    /// The process-global switch isn't asserted directly: every kernel test
+    /// that boots in parallel installs its own value into it. The Err return
+    /// is the proof, since `apply_hot_actions` (the only reload-time writer)
+    /// runs after the load and so can't run on this path.
+    #[test]
+    fn test_reload_refuses_unloadable_config_and_keeps_sync_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("openfang-kernel-reload-test");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let mut config = KernelConfig {
+            home_dir: home_dir.clone(),
+            data_dir: home_dir.join("data"),
+            ..KernelConfig::default()
+        };
+        config.agent_messaging.sync_agent_send_enabled = false;
+        let kernel = OpenFangKernel::boot_with_config(config).expect("Kernel should boot");
+
+        // A type error in an unrelated field, which no lenient pass absorbs.
+        std::fs::write(
+            home_dir.join("config.toml"),
+            "max_cron_jobs = \"lots\"\n\n[agent_messaging]\nsync_agent_send_enabled = false\n",
+        )
+        .unwrap();
+        let err = kernel
+            .reload_config()
+            .expect_err("an unloadable config must refuse the reload");
+        assert!(err.contains("running config unchanged"), "got: {err}");
+        assert!(!kernel.config.agent_messaging.sync_agent_send_enabled);
+
+        // Same file with the typo fixed: the reload goes through again.
+        std::fs::write(
+            home_dir.join("config.toml"),
+            "max_cron_jobs = 10\n\n[agent_messaging]\nsync_agent_send_enabled = false\n",
+        )
+        .unwrap();
+        let plan = kernel.reload_config().expect("a valid config must reload");
+        assert!(
+            !plan
+                .hot_actions
+                .contains(&crate::config_reload::HotAction::UpdateAgentMessaging),
+            "sync stays off on both sides, so no switch action"
         );
 
         kernel.shutdown();
