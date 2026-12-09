@@ -24,9 +24,10 @@ pub const SYNC_SEND_DISABLED_REFUSAL: &str = "agent_send is disabled: the operat
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Install the operator's `sync_agent_send_enabled` value. Called at kernel
-/// boot and again on config hot-reload; the latest call wins.
-pub fn install(sync_agent_send_enabled: bool) {
-    ENABLED.store(sync_agent_send_enabled, Ordering::Relaxed);
+/// boot and again on config hot-reload; the latest call wins. Returns the
+/// value it replaced, so the reload log can show old -> new.
+pub fn install(sync_agent_send_enabled: bool) -> bool {
+    ENABLED.swap(sync_agent_send_enabled, Ordering::Relaxed)
 }
 
 /// Whether the synchronous `agent_send` tool may run.
@@ -44,9 +45,9 @@ mod tests {
     #[test]
     fn defaults_on_and_reinstall_flips_both_ways() {
         assert!(sync_agent_send_enabled());
-        install(false);
+        assert!(install(false), "install returns the replaced value");
         assert!(!sync_agent_send_enabled(), "off must take effect");
-        install(true);
+        assert!(!install(true), "install returns the replaced value");
         assert!(
             sync_agent_send_enabled(),
             "a later install must turn it back on"

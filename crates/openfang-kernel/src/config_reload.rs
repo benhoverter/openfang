@@ -426,6 +426,19 @@ mod tests {
         }
     }
 
+    /// ANAI-307: a reload with `[agent_messaging]` unchanged must not emit
+    /// the hot action, in either switch position.
+    #[test]
+    fn test_agent_messaging_unchanged_is_no_action() {
+        for on in [true, false] {
+            let mut a = default_cfg();
+            a.agent_messaging.sync_agent_send_enabled = on;
+            let plan = build_reload_plan(&a, &a.clone());
+            assert!(!plan.restart_required);
+            assert!(!plan.hot_actions.contains(&HotAction::UpdateAgentMessaging));
+        }
+    }
+
     #[test]
     fn test_api_key_requires_restart() {
         let a = default_cfg();

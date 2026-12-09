@@ -6099,9 +6099,9 @@ impl OpenFangKernel {
                     *guard = new_config.model_override.clone();
                 }
                 HotAction::UpdateAgentMessaging => {
-                    let on = new_config.agent_messaging.sync_agent_send_enabled;
-                    info!("Hot-reload: [agent_messaging] sync_agent_send_enabled = {on}");
-                    openfang_types::agent_messaging::install(on);
+                    let new = new_config.agent_messaging.sync_agent_send_enabled;
+                    let old = openfang_types::agent_messaging::install(new);
+                    info!("Hot-reload: [agent_messaging] sync_agent_send_enabled {old} -> {new}");
                 }
                 HotAction::ReloadFallbackProviders => {
                     info!(
