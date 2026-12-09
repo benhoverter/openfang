@@ -6631,6 +6631,11 @@ impl OpenFangKernel {
         openfang_types::progress_updates::install_min_interval_secs(
             self.config.progress_updates.min_interval_secs,
         );
+        // [agent_messaging] (ANAI-307): operator switch for sync agent_send.
+        // Must precede any agent turn so the first tool call sees it.
+        openfang_types::agent_messaging::install(
+            self.config.agent_messaging.sync_agent_send_enabled,
+        );
 
         // Start heartbeat monitor for agent health checking
         self.start_heartbeat_monitor();
