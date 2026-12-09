@@ -2122,6 +2122,9 @@ pub struct KernelConfig {
     /// `agent_send_async`, ANAI-201).
     #[serde(default)]
     pub async_reply: AsyncReplyConfig,
+    /// Agent-to-agent messaging switches (`[agent_messaging]`, ANAI-307).
+    #[serde(default)]
+    pub agent_messaging: AgentMessagingConfig,
     /// Rate limit on recipient-less `channel_send` progress posts
     /// (`[progress_updates]`).
     #[serde(default)]
@@ -2372,6 +2375,30 @@ impl Default for AsyncReplyConfig {
             default_timeout_secs: crate::async_reply::DEFAULT_TIMEOUT_SECS,
             min_timeout_secs: crate::async_reply::MIN_TIMEOUT_SECS,
             max_timeout_secs: crate::async_reply::MAX_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Agent-to-agent messaging switches exposed in the `[agent_messaging]` config
+/// section (ANAI-307).
+///
+/// Runtime reads go through
+/// `openfang_types::agent_messaging::sync_agent_send_enabled`, which the kernel
+/// installs from this section at boot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentMessagingConfig {
+    /// Whether the synchronous `agent_send` tool may run. Default: true.
+    /// Setting it false makes `agent_send` refuse and point the caller at
+    /// `agent_send_async`; the sync code path stays in place so the switch can
+    /// be flipped back.
+    pub sync_agent_send_enabled: bool,
+}
+
+impl Default for AgentMessagingConfig {
+    fn default() -> Self {
+        Self {
+            sync_agent_send_enabled: true,
         }
     }
 }
@@ -2661,6 +2688,7 @@ impl Default for KernelConfig {
             watchdog: WatchdogConfig::default(),
             agent_wake: AgentWakeConfig::default(),
             async_reply: AsyncReplyConfig::default(),
+            agent_messaging: AgentMessagingConfig::default(),
             progress_updates: ProgressUpdatesConfig::default(),
             convert: ConvertConfig::default(),
             skills: HashMap::new(),
@@ -2885,6 +2913,17 @@ impl std::fmt::Debug for KernelConfig {
                     self.async_reply.default_timeout_secs,
                     self.async_reply.min_timeout_secs,
                     self.async_reply.max_timeout_secs
+                ),
+            )
+            .field(
+                "agent_messaging",
+                &format!(
+                    "sync_agent_send={}",
+                    if self.agent_messaging.sync_agent_send_enabled {
+                        "on"
+                    } else {
+                        "OFF"
+                    }
                 ),
             )
             .field("skills", &format!("{} skill config(s)", self.skills.len()))
@@ -6692,6 +6731,24 @@ mod tests {
         assert_eq!(c.async_reply.default_timeout_secs, 900);
         assert_eq!(c.async_reply.min_timeout_secs, 60);
         assert_eq!(c.async_reply.max_timeout_secs, 3600);
+    }
+
+    /// Sync `agent_send` stays on unless the operator turns it off, including
+    /// for every config file written before `[agent_messaging]` existed.
+    #[test]
+    fn test_agent_messaging_defaults_and_toml() {
+        assert!(
+            KernelConfig::default()
+                .agent_messaging
+                .sync_agent_send_enabled
+        );
+        let absent: KernelConfig = toml::from_str("[agent_wake]\nemit_max = 200\n").unwrap();
+        assert!(absent.agent_messaging.sync_agent_send_enabled);
+        let empty: KernelConfig = toml::from_str("[agent_messaging]\n").unwrap();
+        assert!(empty.agent_messaging.sync_agent_send_enabled);
+        let off: KernelConfig =
+            toml::from_str("[agent_messaging]\nsync_agent_send_enabled = false\n").unwrap();
+        assert!(!off.agent_messaging.sync_agent_send_enabled);
     }
 
     #[test]

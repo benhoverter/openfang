@@ -4799,6 +4799,28 @@ async fn tool_agent_send(
     kernel: Option<&Arc<dyn KernelHandle>>,
     caller_agent_id: Option<&str>,
 ) -> Result<String, String> {
+    tool_agent_send_gated(
+        input,
+        kernel,
+        caller_agent_id,
+        openfang_types::agent_messaging::sync_agent_send_enabled(),
+    )
+    .await
+}
+
+/// `agent_send` with the `[agent_messaging]` switch passed in, so tests can
+/// drive both settings without touching the process-wide install.
+async fn tool_agent_send_gated(
+    input: &serde_json::Value,
+    kernel: Option<&Arc<dyn KernelHandle>>,
+    caller_agent_id: Option<&str>,
+    sync_enabled: bool,
+) -> Result<String, String> {
+    // ANAI-307: refuse before anything else so a disabled send has no side
+    // effects (no depth charge, no kernel call).
+    if !sync_enabled {
+        return Err(openfang_types::agent_messaging::SYNC_SEND_DISABLED_REFUSAL.to_string());
+    }
     let kh = require_kernel(kernel)?;
     let agent_id = input["agent_id"]
         .as_str()
@@ -9511,6 +9533,56 @@ mod tests {
     // guarantee bounds the wait but cannot make the answer useful, so the whole
     // point of these tests is that the refusal happens BEFORE anything durable
     // exists — no correlation, no queue row, no deadline consumed.
+
+    // ANAI-307 sync-off switch. The fake's `send_to_agent` answers "not used",
+    // so that error is the proof a send reached the kernel.
+
+    #[tokio::test]
+    async fn agent_send_refuses_when_sync_is_disabled() {
+        use openfang_types::agent_messaging::SYNC_SEND_DISABLED_REFUSAL;
+        let fake = Arc::new(FakeKernelHandle::new().with_agent("peer", &["file_read"]));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        let input = serde_json::json!({ "agent_id": "peer", "message": "hi" });
+
+        let err = tool_agent_send_gated(&input, Some(&handle), Some("caller"), false)
+            .await
+            .expect_err("a disabled sync send must be refused");
+        assert_eq!(err, SYNC_SEND_DISABLED_REFUSAL, "must not reach the kernel");
+        assert!(
+            err.contains("agent_send_async"),
+            "must name the replacement"
+        );
+        assert!(
+            err.contains("Nothing was sent"),
+            "must say nothing was sent"
+        );
+
+        // Refused before the kernel is even looked up, and before input checks.
+        let err = tool_agent_send_gated(&serde_json::json!({}), None, None, false)
+            .await
+            .expect_err("refusal must not depend on input or kernel");
+        assert_eq!(err, SYNC_SEND_DISABLED_REFUSAL);
+    }
+
+    #[tokio::test]
+    async fn agent_send_reaches_the_kernel_when_sync_is_enabled() {
+        let fake = Arc::new(FakeKernelHandle::new().with_agent("peer", &["file_read"]));
+        let handle: Arc<dyn crate::kernel_handle::KernelHandle> = fake.clone();
+        let input = serde_json::json!({ "agent_id": "peer", "message": "hi" });
+
+        let err = tool_agent_send_gated(&input, Some(&handle), Some("caller"), true)
+            .await
+            .expect_err("the fake kernel answers every send with an error");
+        assert_eq!(err, "not used", "an enabled send must reach the kernel");
+
+        // The production entry point uses the installed switch, which defaults
+        // to on: nothing in this test binary installs it.
+        assert!(openfang_types::agent_messaging::sync_agent_send_enabled());
+        let err = tool_agent_send(&input, Some(&handle), Some("caller"))
+            .await
+            .expect_err("the fake kernel answers every send with an error");
+        assert_eq!(err, "not used", "default config must leave sync on");
+    }
 
     #[tokio::test]
     async fn requires_tools_refuses_a_target_missing_the_tool() {

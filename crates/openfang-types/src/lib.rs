@@ -4,6 +4,7 @@
 //! runtime, memory substrate, and wire protocol. It contains no business logic.
 
 pub mod agent;
+pub mod agent_messaging;
 pub mod agent_wake;
 pub mod approval;
 pub mod async_reply;
