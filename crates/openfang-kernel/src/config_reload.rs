@@ -48,6 +48,9 @@ pub enum HotAction {
     /// Global model override (`[model_override]`) changed — swap the fleet-flip
     /// knob in-place; new agent spawns pick it up without a restart.
     UpdateModelOverride,
+    /// `[agent_messaging]` changed (ANAI-307) — re-install the sync
+    /// `agent_send` switch; the next tool call sees the new value.
+    UpdateAgentMessaging,
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +210,12 @@ pub fn build_reload_plan(old: &KernelConfig, new: &KernelConfig) -> ReloadPlan {
     // spawn without a daemon bounce.
     if field_changed(&old.model_override, &new.model_override) {
         plan.hot_actions.push(HotAction::UpdateModelOverride);
+    }
+
+    // `[agent_messaging]` (ANAI-307) is an operator escape hatch, so it must
+    // flip on a running daemon rather than wait for a restart.
+    if field_changed(&old.agent_messaging, &new.agent_messaging) {
+        plan.hot_actions.push(HotAction::UpdateAgentMessaging);
     }
 
     // Home/data directory changes
@@ -400,6 +409,21 @@ mod tests {
             .restart_reasons
             .iter()
             .any(|r| r.contains("api_listen")));
+    }
+
+    /// ANAI-307: flipping the sync-send switch is a hot action both ways,
+    /// never a restart and never a silent "no change".
+    #[test]
+    fn test_agent_messaging_is_hot_both_ways() {
+        let on = default_cfg();
+        assert!(on.agent_messaging.sync_agent_send_enabled, "default is on");
+        let mut off = default_cfg();
+        off.agent_messaging.sync_agent_send_enabled = false;
+        for (a, b) in [(&on, &off), (&off, &on)] {
+            let plan = build_reload_plan(a, b);
+            assert!(!plan.restart_required);
+            assert_eq!(plan.hot_actions, vec![HotAction::UpdateAgentMessaging]);
+        }
     }
 
     #[test]

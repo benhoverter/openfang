@@ -2384,7 +2384,7 @@ impl Default for AsyncReplyConfig {
 ///
 /// Runtime reads go through
 /// `openfang_types::agent_messaging::sync_agent_send_enabled`, which the kernel
-/// installs from this section at boot.
+/// installs from this section at boot and again on config hot-reload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentMessagingConfig {

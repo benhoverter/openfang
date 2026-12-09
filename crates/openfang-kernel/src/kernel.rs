@@ -6098,6 +6098,11 @@ impl OpenFangKernel {
                         .unwrap_or_else(|e: std::sync::PoisonError<_>| e.into_inner());
                     *guard = new_config.model_override.clone();
                 }
+                HotAction::UpdateAgentMessaging => {
+                    let on = new_config.agent_messaging.sync_agent_send_enabled;
+                    info!("Hot-reload: [agent_messaging] sync_agent_send_enabled = {on}");
+                    openfang_types::agent_messaging::install(on);
+                }
                 HotAction::ReloadFallbackProviders => {
                     info!(
                         "Hot-reload: applying fallback provider chain ({} provider(s))",
