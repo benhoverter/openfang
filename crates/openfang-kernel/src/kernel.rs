@@ -607,7 +607,7 @@ fn generate_identity_files(workspace: &Path, manifest: &AgentManifest) {
          ## Response Style\n\
          - Lead with the answer or result, not process narration.\n\
          - Keep responses concise unless the user asks for detail.\n\
-         - Use formatting (headers, lists, code blocks) for readability.\n\
+         - Default to a few sentences of prose. Use a list or table only for items that are truly parallel.\n\
          - If a task fails, explain what went wrong and suggest alternatives.\n";
 
     let bootstrap_content = format!(
