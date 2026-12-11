@@ -153,23 +153,35 @@ const WRITE_PROTECTED_ROOT_FILES: &[(&str, &str)] = &[
     ("config.toml", "config"),
 ];
 
+/// The subtree directly under the OpenFang home that holds every agent's
+/// manifest. `agent.toml` carries the agent's capabilities, `file_policy` and
+/// shell allowlist, so a write here is an agent widening its own permissions
+/// or another agent's. The whole subtree is protected, matching the shell
+/// gatekeeper's `agent_config_write` flag; manifests are the operator's.
+const WRITE_PROTECTED_ROOT_DIR: (&str, &str) = ("agents", "agent-config");
+
 /// Returns `Some(reason)` if `path` is an OpenFang-home file agents may read but
 /// must never write, whatever their `file_policy` grants.
 ///
 /// That is [`WRITE_PROTECTED_ROOT_FILES`]: `RULES.md`, which the daemon injects
-/// into every agent's prompt, and `gatekeeper.md`, the judge's policy. Several
-/// manifests grant `write` on all of `~/.openfang`, which reached both. Reads
-/// stay open — agents are told to consult the rules.
+/// into every agent's prompt, and `gatekeeper.md`, the judge's policy; plus
+/// everything under [`WRITE_PROTECTED_ROOT_DIR`], the agent manifests. Several
+/// manifests grant `write` on all of `~/.openfang`, which reached all of them.
+/// Reads stay open — agents are told to consult the rules.
 ///
-/// Three tests, any one refuses:
+/// Four tests, any one refuses:
 /// 1. **Identity.** If `path` exists and is the same file (device + inode) as
-///    a protected one, under any spelling or through a hardlink made anywhere.
+///    a protected root file or any `agents/*/agent.toml`, under any spelling
+///    or through a hardlink made anywhere.
 /// 2. **Name, ASCII case-insensitive**, for the create case where there is no
 ///    inode yet: `rules.MD`. Exact name, so `RULES.md.bak-*` stays writable.
-/// 3. **Any non-ASCII name directly under the home.** APFS folds Unicode case:
+/// 3. **At or under `agents/`**, ASCII case-insensitive, at any depth.
+/// 4. **Any non-ASCII first component under the home**, at any depth. APFS
+///    folds Unicode case:
 ///    `RULEſ.md` (U+017F) and `gate\u{212A}eeper.md` (Kelvin sign) open the
 ///    real files, and when the real one is absent they create a file the
-///    daemon's ASCII lookup then opens. The shell half applies the same rule
+///    daemon's ASCII lookup then opens; `agentſ/` opens `agents/` the same
+///    way. The shell half applies the same rule
 ///    (`openfang_types::gatekeeper::names_non_ascii_root_name`). A name that is
 ///    not UTF-8 is treated the same way.
 ///
@@ -185,20 +197,48 @@ pub(crate) fn is_write_protected_openfang_path(path: &Path) -> Option<&'static s
                 }
             }
         }
+        if is_agent_manifest_inode(&candidate, &canon_home.join(WRITE_PROTECTED_ROOT_DIR.0)) {
+            return Some(WRITE_PROTECTED_ROOT_DIR.1);
+        }
     }
     let rel = path.strip_prefix(&canon_home).ok()?;
     let mut comps = rel.components();
     let first = comps.next()?.as_os_str();
-    if comps.next().is_some() {
-        return None;
-    }
     let Some(first) = first.to_str().filter(|s| s.is_ascii()) else {
         return Some("non-ascii-root-name");
     };
+    if first.eq_ignore_ascii_case(WRITE_PROTECTED_ROOT_DIR.0) {
+        return Some(WRITE_PROTECTED_ROOT_DIR.1);
+    }
+    if comps.next().is_some() {
+        return None;
+    }
     WRITE_PROTECTED_ROOT_FILES
         .iter()
         .find(|(name, _)| first.eq_ignore_ascii_case(name))
         .map(|(_, reason)| *reason)
+}
+
+/// True if `candidate` is the same file as some `<agents_dir>/*/agent.toml`.
+/// Only a file with more than one link can be one reached by another name,
+/// so the directory scan runs only then.
+#[cfg(unix)]
+fn is_agent_manifest_inode(candidate: &std::fs::Metadata, agents_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if candidate.nlink() < 2 {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(agents_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        std::fs::metadata(e.path().join("agent.toml")).is_ok_and(|m| same_inode(candidate, &m))
+    })
+}
+
+#[cfg(not(unix))]
+fn is_agent_manifest_inode(_: &std::fs::Metadata, _: &Path) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -1068,7 +1108,8 @@ mod tests {
         assert!(resolve_with_policy("plain.md", &ws, Some(&fp), true, true).is_ok());
     }
 
-    /// The non-ASCII rule is the root only: workspaces may name files freely.
+    /// The non-ASCII rule is the first component only: workspaces may name
+    /// files freely.
     #[test]
     fn non_ascii_names_below_the_root_stay_writable() {
         let h = FakeHome::new();
@@ -1077,10 +1118,10 @@ mod tests {
         let fp = whole_home_write(&h);
         let name = format!("{LONG_S}notes-caf\u{e9}.md");
         assert!(resolve_with_policy(&name, &ws, Some(&fp), true, true).is_ok());
-        // Any other subdir of the root, by absolute path: still writable.
-        let agents = h.path.join("agents").join("b");
-        std::fs::create_dir_all(&agents).unwrap();
-        let deep = agents.join(format!("caf\u{e9}-{KELVIN}.toml"));
+        // Any other unprotected subdir of the root, by absolute path: still writable.
+        let other = h.path.join("scripts").join("b");
+        std::fs::create_dir_all(&other).unwrap();
+        let deep = other.join(format!("caf\u{e9}-{KELVIN}.toml"));
         assert!(resolve_with_policy(deep.to_str().unwrap(), &ws, Some(&fp), true, true).is_ok());
         // A non-ASCII name AT the root is refused for writes but stays readable.
         let root_name = h.path.join("caf\u{e9}.md");
@@ -1088,5 +1129,110 @@ mod tests {
         let root_str = root_name.to_str().unwrap();
         assert!(resolve_with_policy(root_str, &ws, Some(&fp), true, true).is_err());
         assert!(resolve_with_policy(root_str, &ws, Some(&fp), false, true).is_ok());
+    }
+
+    // -------------------------------------------------------------------
+    // agents/: manifests are readable, never writable, whatever file_policy grants
+    // -------------------------------------------------------------------
+
+    fn agent_dir(h: &FakeHome, name: &str) -> PathBuf {
+        let d = h.path.join("agents").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("agent.toml"), "name = \"x\"").unwrap();
+        d
+    }
+
+    #[test]
+    fn own_agent_toml_write_is_denied_and_read_allowed() {
+        let h = FakeHome::new();
+        let d = agent_dir(&h, "me");
+        let fp = whole_home_write(&h);
+        let abs = d.join("agent.toml");
+        let e = resolve_with_policy(abs.to_str().unwrap(), &d, Some(&fp), true, true).unwrap_err();
+        assert!(e.contains("agent-config"), "got: {e}");
+        assert!(resolve_with_policy(abs.to_str().unwrap(), &d, Some(&fp), false, true).is_ok());
+    }
+
+    #[test]
+    fn other_agent_toml_write_is_denied() {
+        let h = FakeHome::new();
+        agent_dir(&h, "me");
+        let other = agent_dir(&h, "other");
+        let e = write_denied(&h, "agents/other/agent.toml").unwrap_err();
+        assert!(e.contains("agent-config"), "got: {e}");
+        // Under the legacy clamp with a workspace mis-scoped to the agent dir.
+        assert!(resolve_with_policy("agent.toml", &other, None, true, false).is_err());
+    }
+
+    /// Creating a manifest, a backup, or a new agent dir file is a write too.
+    #[test]
+    fn agents_subtree_create_and_backup_are_denied() {
+        let h = FakeHome::new();
+        let d = agent_dir(&h, "me");
+        std::fs::remove_file(d.join("agent.toml")).unwrap();
+        assert!(write_denied(&h, "agents/me/agent.toml").is_err(), "create");
+        assert!(
+            write_denied(&h, "agents/me/agent.toml.bak-1").is_err(),
+            "backup"
+        );
+        assert!(write_denied(&h, "agents/new.toml").is_err(), "flat file");
+    }
+
+    #[test]
+    fn agents_case_and_unicode_spellings_are_denied() {
+        let h = FakeHome::new();
+        agent_dir(&h, "me");
+        assert!(
+            write_denied(&h, "AGENTS/me/agent.toml").is_err(),
+            "ascii case"
+        );
+        let e = write_denied(&h, &format!("agent{LONG_S}/me/agent.toml"));
+        assert!(e.is_err(), "long s");
+        // The predicate itself, so a missing parent can't pass the test alone.
+        let deep = h
+            .path
+            .join(format!("agent{LONG_S}"))
+            .join("me")
+            .join("agent.toml");
+        assert_eq!(
+            is_write_protected_openfang_path(&deep),
+            Some("non-ascii-root-name")
+        );
+        let upper = h.path.join("Agents").join("me").join("agent.toml");
+        assert_eq!(
+            is_write_protected_openfang_path(&upper),
+            Some("agent-config")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_toml_write_through_symlink_or_hardlink_is_denied() {
+        let h = FakeHome::new();
+        let d = agent_dir(&h, "me");
+        let ws = h.path.join("workspaces").join("me");
+        std::fs::create_dir_all(&ws).unwrap();
+        let fp = whole_home_write(&h);
+        std::os::unix::fs::symlink(d.join("agent.toml"), ws.join("cfg.toml")).unwrap();
+        assert!(
+            resolve_with_policy("cfg.toml", &ws, Some(&fp), true, true).is_err(),
+            "symlink"
+        );
+        std::fs::hard_link(d.join("agent.toml"), ws.join("hl.toml")).unwrap();
+        let e = resolve_with_policy("hl.toml", &ws, Some(&fp), true, true).unwrap_err();
+        assert!(e.contains("agent-config"), "hardlink, got: {e}");
+        assert!(resolve_with_policy("hl.toml", &ws, Some(&fp), false, true).is_ok());
+    }
+
+    /// Names that only look like `agents` are ordinary paths.
+    #[test]
+    fn agents_lookalike_dirs_stay_writable() {
+        let h = FakeHome::new();
+        for dir in ["agents-archive", "workspaces/me/agents"] {
+            let d = h.path.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            let rel = format!("{dir}/agent.toml");
+            assert!(write_denied(&h, &rel).is_ok(), "{dir}");
+        }
     }
 }
