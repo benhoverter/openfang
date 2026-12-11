@@ -116,6 +116,25 @@ fn safe_resolve_parent(path: &str) -> Result<std::path::PathBuf, serde_json::Val
     Ok(canonical_parent.join(file_name))
 }
 
+/// Run the sandbox floor on an already-canonical read path, then check the
+/// FileRead grant against that real path too. The grant was matched on the
+/// raw path; a symlink under a granted prefix must not carry the read past it.
+fn floor_read(
+    state: &GuestState,
+    canonical: std::path::PathBuf,
+) -> Result<std::path::PathBuf, serde_json::Value> {
+    let real = canonical
+        .to_str()
+        .ok_or_else(|| "Invalid path: not UTF-8".to_string())
+        .and_then(|p| crate::workspace_sandbox::sandbox_floor(p, Path::new("/")))
+        .map_err(|e| json!({"error": e}))?;
+    check_capability(
+        &state.capabilities,
+        &Capability::FileRead(real.to_string_lossy().into_owned()),
+    )?;
+    Ok(real)
+}
+
 // ---------------------------------------------------------------------------
 // SSRF protection — delegates to the canonical implementation in web_fetch.rs
 // ---------------------------------------------------------------------------
@@ -150,6 +169,10 @@ fn host_fs_read(state: &GuestState, params: &serde_json::Value) -> serde_json::V
         Ok(c) => c,
         Err(e) => return e,
     };
+    let canonical = match floor_read(state, canonical) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     match std::fs::read_to_string(&canonical) {
         Ok(content) => json!({"ok": content}),
         Err(e) => json!({"error": format!("fs_read failed: {e}")}),
@@ -177,7 +200,27 @@ fn host_fs_write(state: &GuestState, params: &serde_json::Value) -> serde_json::
         Ok(p) => p,
         Err(e) => return e,
     };
-    match std::fs::write(&write_path, content) {
+    // SECURITY: the same floor the file tools run. A broad FileWrite glob must
+    // not reach agent manifests, RULES.md, config.toml or other protected
+    // paths. Write to the path it returns: it follows an existing symlink at
+    // the final component, which safe_resolve_parent does not.
+    let write_path = match write_path
+        .to_str()
+        .ok_or_else(|| "Invalid path: not UTF-8".to_string())
+        .and_then(|p| crate::workspace_sandbox::write_floor(p, Path::new("/")))
+    {
+        Ok(p) => p,
+        Err(e) => return json!({"error": e}),
+    };
+    // The grant was matched on the raw path; check it against the real one
+    // too, so a link under a granted prefix cannot carry the write past it.
+    if let Err(e) = check_capability(
+        &state.capabilities,
+        &Capability::FileWrite(write_path.to_string_lossy().into_owned()),
+    ) {
+        return e;
+    }
+    match crate::workspace_sandbox::write_no_follow(&write_path, content.as_bytes()) {
         Ok(()) => json!({"ok": true}),
         Err(e) => json!({"error": format!("fs_write failed: {e}")}),
     }
@@ -194,6 +237,10 @@ fn host_fs_list(state: &GuestState, params: &serde_json::Value) -> serde_json::V
     }
     // SECURITY: Reject path traversal after capability gate
     let canonical = match safe_resolve_path(path) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let canonical = match floor_read(state, canonical) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -550,6 +597,178 @@ mod tests {
     fn test_safe_resolve_parent_traversal() {
         assert!(safe_resolve_parent("../malicious.txt").is_err());
         assert!(safe_resolve_parent("/tmp/../../etc/shadow").is_err());
+    }
+
+    // WASM fs_write runs the file tools' write floor, so a broad FileWrite
+    // glob cannot reach protected OpenFang paths.
+
+    fn write_at(path: &std::path::Path) -> serde_json::Value {
+        let state = test_state(vec![Capability::FileWrite("*".to_string())]);
+        host_fs_write(
+            &state,
+            &json!({"path": path.to_str().unwrap(), "content": "x"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_fs_write_denies_agent_manifest() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let dir = h.path.join("agents").join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "orig").unwrap();
+        let r = write_at(&dir.join("agent.toml"));
+        assert!(r["error"].as_str().unwrap().contains("agent-config"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("agent.toml")).unwrap(),
+            "orig"
+        );
+        // Creating a new file under agents/ is refused too.
+        let r = write_at(&dir.join("agent.toml.bak"));
+        assert!(r["error"].as_str().unwrap().contains("agent-config"), "{r}");
+        assert!(!dir.join("agent.toml.bak").exists());
+    }
+
+    #[tokio::test]
+    async fn test_fs_write_denies_rules_md() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        std::fs::write(h.path.join("RULES.md"), "orig").unwrap();
+        let r = write_at(&h.path.join("RULES.md"));
+        assert!(r["error"].as_str().unwrap().contains("fleet-rules"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(h.path.join("RULES.md")).unwrap(),
+            "orig"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fs_write_denies_sensitive_path() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let r = write_at(&h.path.join("secrets.env"));
+        assert!(r["error"].as_str().unwrap().contains("secrets"), "{r}");
+        assert!(!h.path.join("secrets.env").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_write_denies_symlink_to_manifest() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let dir = h.path.join("agents").join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("agent.toml"), "orig").unwrap();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(dir.join("agent.toml"), ws.join("link.toml")).unwrap();
+        let r = write_at(&ws.join("link.toml"));
+        assert!(r["error"].as_str().unwrap().contains("agent-config"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("agent.toml")).unwrap(),
+            "orig"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fs_write_allows_workspace_file() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        let r = write_at(&ws.join("out.txt"));
+        assert_eq!(r["ok"], json!(true), "{r}");
+        assert_eq!(std::fs::read_to_string(ws.join("out.txt")).unwrap(), "x");
+    }
+
+    // A grant matched on the raw path must also match the real path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_write_grant_checked_on_real_path() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let ws = h.path.join("workspaces").join("a");
+        let other = h.path.join("workspaces").join("b");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("t.txt"), "orig").unwrap();
+        std::os::unix::fs::symlink(other.join("t.txt"), ws.join("link.txt")).unwrap();
+        let ws_c = ws.canonicalize().unwrap();
+        let state = test_state(vec![Capability::FileWrite(format!("{}/*", ws_c.display()))]);
+        let r = host_fs_write(
+            &state,
+            &json!({"path": ws_c.join("link.txt").to_str().unwrap(), "content": "x"}),
+        );
+        assert!(r["error"].as_str().unwrap().contains("denied"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(other.join("t.txt")).unwrap(),
+            "orig"
+        );
+    }
+
+    // A dangling link must not let a write create its target.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_write_refuses_dangling_link() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let agent = h.path.join("agents").join("a");
+        std::fs::create_dir_all(&agent).unwrap();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(agent.join("new.toml"), ws.join("out.toml")).unwrap();
+        let r = write_at(&ws.join("out.toml"));
+        assert!(r["error"].as_str().unwrap().contains("symlink"), "{r}");
+        assert!(!agent.join("new.toml").exists());
+    }
+
+    fn read_state() -> GuestState {
+        test_state(vec![Capability::FileRead("*".to_string())])
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_denies_sensitive_paths() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        std::fs::write(h.path.join("config.toml"), "k = 1").unwrap();
+        std::fs::write(h.path.join("secrets.env"), "KEY=x").unwrap();
+        for name in ["config.toml", "secrets.env"] {
+            let p = h.path.join(name);
+            let r = host_fs_read(&read_state(), &json!({"path": p.to_str().unwrap()}));
+            assert!(
+                r["error"].as_str().unwrap().contains("denied"),
+                "{name}: {r}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_denies_sensitive_dir() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        std::fs::create_dir_all(h.path.join("vault")).unwrap();
+        let p = h.path.join("vault");
+        let r = host_fs_list(&read_state(), &json!({"path": p.to_str().unwrap()}));
+        assert!(r["error"].as_str().unwrap().contains("denied"), "{r}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_fs_read_denies_symlink_to_secrets() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        std::fs::write(h.path.join("secrets.env"), "KEY=x").unwrap();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(h.path.join("secrets.env"), ws.join("s.txt")).unwrap();
+        let p = ws.join("s.txt");
+        let r = host_fs_read(&read_state(), &json!({"path": p.to_str().unwrap()}));
+        assert!(r["error"].as_str().unwrap().contains("denied"), "{r}");
+    }
+
+    #[tokio::test]
+    async fn test_fs_read_and_list_allow_workspace() {
+        let h = crate::workspace_sandbox::tests::FakeHome::new();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("n.txt"), "hi").unwrap();
+        let r = host_fs_read(
+            &read_state(),
+            &json!({"path": ws.join("n.txt").to_str().unwrap()}),
+        );
+        assert_eq!(r["ok"], json!("hi"), "{r}");
+        let r = host_fs_list(&read_state(), &json!({"path": ws.to_str().unwrap()}));
+        assert_eq!(r["ok"], json!(["n.txt"]), "{r}");
     }
 
     // SSRF tests now exercise the canonical implementation in web_fetch.rs,

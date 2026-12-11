@@ -3707,8 +3707,10 @@ async fn tool_file_write(
     } else {
         None
     };
-    tokio::fs::write(&resolved, content)
+    let (path, bytes) = (resolved.clone(), content.as_bytes().to_vec());
+    tokio::task::spawn_blocking(move || crate::workspace_sandbox::write_no_follow(&path, &bytes))
         .await
+        .map_err(|e| format!("Failed to write file: {e}"))?
         .map_err(|e| format!("Failed to write file: {e}"))?;
     if audited {
         crate::context_audit::record_write(

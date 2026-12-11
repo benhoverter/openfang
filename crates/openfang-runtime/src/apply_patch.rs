@@ -820,6 +820,15 @@ async fn plan_op(
     }
 }
 
+/// Write a path the floor already resolved without following a symlink at the
+/// leaf, so a link planted after planning can't redirect the write.
+async fn write_leaf(path: &Path, content: &str) -> std::io::Result<()> {
+    let (path, bytes) = (path.to_path_buf(), content.as_bytes().to_vec());
+    tokio::task::spawn_blocking(move || crate::workspace_sandbox::write_no_follow(&path, &bytes))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Carry out one planned change and record it in the context audit.
 async fn commit(action: Action, agent_id: Option<&str>, result: &mut PatchResult) {
     match action {
@@ -837,7 +846,7 @@ async fn commit(action: Action, agent_id: Option<&str>, result: &mut PatchResult
             } else {
                 None
             };
-            match tokio::fs::write(&path, &content).await {
+            match write_leaf(&path, &content).await {
                 Ok(()) => {
                     result.files_added += 1;
                     crate::context_audit::record_write(
@@ -863,7 +872,7 @@ async fn commit(action: Action, agent_id: Option<&str>, result: &mut PatchResult
             if let Some(parent) = target.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-            match tokio::fs::write(&target, &patched).await {
+            match write_leaf(&target, &patched).await {
                 Ok(()) => {
                     result.files_updated += 1;
                     if moved {

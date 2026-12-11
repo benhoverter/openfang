@@ -282,6 +282,15 @@ pub(crate) fn sandbox_floor(user_path: &str, workspace_root: &Path) -> Result<Pa
             .canonicalize()
             .map_err(|e| format!("Failed to resolve path: {e}"))?
     } else {
+        // A dangling symlink: `exists()` follows the link and reports false,
+        // so the checks below would see the link's own name while a write
+        // through it creates the target, wherever it points.
+        if candidate.symlink_metadata().is_ok() {
+            return Err(format!(
+                "Access denied: path '{user_path}' is a symlink to a file \
+                 that does not exist"
+            ));
+        }
         // For new files: canonicalize the parent and append the filename
         let parent = candidate
             .parent()
@@ -373,9 +382,49 @@ pub fn resolve_sandbox_path(user_path: &str, workspace_root: &Path) -> Result<Pa
     enforce_workspace_clamp(canon, workspace_root)
 }
 
+/// The floor for a write: [`sandbox_floor`] plus the read-only OpenFang paths
+/// ([`is_write_protected_openfang_path`]). Every write path an agent or a skill
+/// can name goes through this, whatever else gates it.
+pub(crate) fn write_floor(user_path: &str, workspace_root: &Path) -> Result<PathBuf, String> {
+    let canon = sandbox_floor(user_path, workspace_root)?;
+    if let Some(reason) = is_write_protected_openfang_path(&canon) {
+        tracing::warn!(
+            target: "openfang_runtime::sandbox",
+            user_path = %user_path,
+            resolved = %canon.display(),
+            reason = reason,
+            "Write denied: read-only OpenFang path"
+        );
+        return Err(format!(
+            "Access denied: path '{user_path}' resolves to a read-only \
+             OpenFang resource ({reason}). Agents may read it but never \
+             write it; changes to it are the operator's."
+        ));
+    }
+    Ok(canon)
+}
+
+/// Write `bytes` to a path the floor already resolved, refusing a symlink at
+/// the final component. After canonicalization a legitimate leaf is never a
+/// link, so this only closes the window where one is planted after the check.
+/// `O_NONBLOCK` makes a planted FIFO with no reader fail (ENXIO) instead of
+/// pinning the calling thread; regular files are unaffected.
+pub(crate) fn write_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    opts.open(path)?.write_all(bytes)
+}
+
 /// Resolve a user-supplied path under an optional `file_policy`.
 ///
-/// - The floor always runs first (`..`-reject, canonicalize, sensitive-path deny).
+/// - The floor always runs first (`..`-reject, canonicalize, sensitive-path
+///   deny, and for writes [`write_floor`]).
 /// - `None` or a disabled policy => legacy workspace clamp (back-compat).
 /// - An enabled policy => longest-prefix tier evaluation against the canonical
 ///   path. `Deny` rejects; `Read` rejects writes; `Write` allows; `Prompt`
@@ -388,23 +437,11 @@ pub fn resolve_with_policy(
     needs_write: bool,
     prompt_preapproved: bool,
 ) -> Result<PathBuf, String> {
-    let canon = sandbox_floor(user_path, workspace_root)?;
-    if needs_write {
-        if let Some(reason) = is_write_protected_openfang_path(&canon) {
-            tracing::warn!(
-                target: "openfang_runtime::sandbox",
-                user_path = %user_path,
-                resolved = %canon.display(),
-                reason = reason,
-                "Write denied: read-only OpenFang path"
-            );
-            return Err(format!(
-                "Access denied: path '{user_path}' resolves to a read-only \
-                 OpenFang resource ({reason}). Agents may read it but never \
-                 write it; changes to it are the operator's."
-            ));
-        }
-    }
+    let canon = if needs_write {
+        write_floor(user_path, workspace_root)?
+    } else {
+        sandbox_floor(user_path, workspace_root)?
+    };
     match file_policy {
         None => enforce_workspace_clamp(canon, workspace_root),
         Some(fp) if !fp.is_active() => enforce_workspace_clamp(canon, workspace_root),
@@ -458,7 +495,7 @@ pub(crate) fn assert_prevalidated(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
 
@@ -547,15 +584,17 @@ mod tests {
     use std::sync::Mutex;
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    struct FakeHome {
+    /// Shared with other modules' tests (host_functions) so every test that
+    /// sets OPENFANG_HOME holds the same lock.
+    pub(crate) struct FakeHome {
         _dir: TempDir,
-        path: PathBuf,
+        pub(crate) path: PathBuf,
         _guard: std::sync::MutexGuard<'static, ()>,
         prev: Option<String>,
     }
 
     impl FakeHome {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let prev = std::env::var("OPENFANG_HOME").ok();
             let dir = TempDir::new().unwrap();
@@ -1028,6 +1067,47 @@ mod tests {
         let fp = whole_home_write(h);
         let abs = h.path.join(name);
         resolve_with_policy(abs.to_str().unwrap(), &h.path, Some(&fp), true, true)
+    }
+
+    /// The file tools' path: a dangling link in a workspace pointing under
+    /// agents/ is refused, and nothing is created at its target.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_link_write_is_denied() {
+        let h = FakeHome::new();
+        let agent = h.path.join("agents").join("a");
+        std::fs::create_dir_all(&agent).unwrap();
+        let ws = h.path.join("workspaces").join("a");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(agent.join("new.toml"), ws.join("out.toml")).unwrap();
+        let e = write_denied(&h, "workspaces/a/out.toml").unwrap_err();
+        assert!(e.contains("symlink"), "got: {e}");
+        assert!(!agent.join("new.toml").exists());
+    }
+
+    /// The open-time half: a link planted after the floor ran is refused.
+    #[cfg(unix)]
+    #[test]
+    fn write_no_follow_refuses_link_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_no_follow(&link, b"x").is_err());
+        assert!(!target.exists());
+        write_no_follow(&dir.path().join("plain.txt"), b"x").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("plain.txt")).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_no_follow_refuses_readerless_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err = write_no_follow(&fifo, b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENXIO));
     }
 
     /// On APFS `RULEſ.md` opens RULES.md (measured on this box: same inode).
