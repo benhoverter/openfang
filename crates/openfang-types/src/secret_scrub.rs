@@ -89,6 +89,19 @@
 //! content digests and state tokens, and scrambling them breaks ordinary work.
 //! A hex secret we hold is still caught by pass 1.
 //!
+//! **Pre-signed S3 upload URLs on [`PRESIGNED_S3_HOSTS`] keep their
+//! `X-Amz-Credential`.** That parameter is an access key ID plus scope, an
+//! identifier rather than a secret, and the model has to send the URL back
+//! byte for byte or S3 rejects the signature. The exemption is narrow on
+//! purpose so it cannot carry anything else past the shape passes: exact
+//! https host with no userinfo or port, one `AWS4-HMAC-SHA256` algorithm,
+//! one 64-hex signature, one credential, and that credential must be exactly
+//! `AKIA<16>/<yyyymmdd>/<region>/s3/aws4_request`. Anything else in the slot
+//! is scrubbed as before. Pass 1 still runs first, so a key ID we hold is
+//! replaced even inside an allowed URL. Adding a host is a code review, not a
+//! config change; never add a shared host such as `s3.amazonaws.com`, where
+//! anyone can mint a signed URL.
+//!
 //! ## Threat model, and accepted leaks
 //!
 //! **This filters accidents, not a hostile agent.** `rev`, `base64`, `xxd`,
@@ -200,6 +213,18 @@ const MIN_OPAQUE_SEGMENT: usize = 20;
 /// Base64 file signatures. An inline image or PDF is not a credential, and
 /// scrambling it breaks any patch whose context includes it.
 const BASE64_FILE_MAGIC: &[&str] = &["iVBORw0KGgo", "/9j/", "R0lGOD", "UklGR", "JVBERi0"];
+
+/// Hosts whose pre-signed S3 URLs keep their `X-Amz-Credential` (see the
+/// module docs), each paired with the only region its credential scope may
+/// name. Exact names only, compared case-insensitively. Pinning the region
+/// keeps the protected span from carrying arbitrary lowercase text.
+pub const PRESIGNED_S3_HOSTS: &[(&str, &str)] =
+    &[("tripo-data.s3.us-west-2.amazonaws.com", "us-west-2")];
+
+/// Brackets an index standing in for a protected span while the shape passes
+/// run. Neither is a run, key or value character, so no pass can match it.
+const PROTECT_OPEN: char = '\u{E000}';
+const PROTECT_CLOSE: char = '\u{E001}';
 
 /// What a removed private-key block is replaced with. Also refused on the way
 /// back in: writing it over a key file destroys the key.
@@ -541,8 +566,10 @@ impl SecretScrubber {
         if pem > 0 {
             self.pem_redacted.store(true, Ordering::Relaxed);
         }
+        let (out, kept) = mask_presigned_credentials(&out);
         let (out, assigned) = self.scrub_assignments(&out);
         let (out, runs) = self.scrub_runs(&out);
+        let out = unmask_presigned_credentials(out, &kept);
         Scrubbed {
             text: out,
             known,
@@ -1047,6 +1074,134 @@ fn floor_boundary(s: &str, i: usize) -> usize {
 
 fn is_key_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+}
+
+/// Swap each protected `X-Amz-Credential` value for an inert placeholder.
+/// Returns the masked text and the values, in placeholder-index order.
+fn mask_presigned_credentials(text: &str) -> (String, Vec<String>) {
+    let mut kept = Vec::new();
+    // Text that already holds a placeholder character could forge one: fail
+    // closed and protect nothing.
+    if text.contains([PROTECT_OPEN, PROTECT_CLOSE]) {
+        return (text.to_string(), kept);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find("https://") {
+        let start = search + rel;
+        let end = text[start..]
+            .find(|c: char| !is_url_char(c))
+            .map_or(text.len(), |i| start + i);
+        if let Some((vs, ve)) = presigned_credential_span(&text[start..end]) {
+            out.push_str(&text[cursor..start + vs]);
+            out.push(PROTECT_OPEN);
+            out.push_str(&kept.len().to_string());
+            out.push(PROTECT_CLOSE);
+            kept.push(text[start + vs..start + ve].to_string());
+            cursor = start + ve;
+        }
+        search = end;
+    }
+    out.push_str(&text[cursor..]);
+    (out, kept)
+}
+
+fn unmask_presigned_credentials(mut text: String, kept: &[String]) -> String {
+    for (i, value) in kept.iter().enumerate() {
+        let placeholder = format!("{PROTECT_OPEN}{i}{PROTECT_CLOSE}");
+        text = text.replacen(&placeholder, value, 1);
+    }
+    text
+}
+
+/// Characters that can continue a URL token. Quotes, brackets and
+/// backslashes end it, so a URL inside JSON or markdown is cut cleanly.
+fn is_url_char(c: char) -> bool {
+    c.is_ascii_graphic()
+        && !matches!(
+            c,
+            '"' | '\'' | '<' | '>' | '`' | '\\' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^'
+        )
+}
+
+/// Byte span of the `X-Amz-Credential` value inside `url` when `url` is a
+/// pre-signed S3 URL that qualifies for the exemption; `None` otherwise.
+fn presigned_credential_span(url: &str) -> Option<(usize, usize)> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.contains(['@', ':']) {
+        return None;
+    }
+    let region = PRESIGNED_S3_HOSTS
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(authority))?
+        .1;
+    // The query is the part between the first `?` and the first `#`; a `?`
+    // inside the fragment does not start one.
+    let q_end = url.find('#').unwrap_or(url.len());
+    let q_start = url[..q_end].find('?')? + 1;
+    let (mut algorithms, mut signatures, mut credentials) = (0usize, 0usize, 0usize);
+    let (mut algorithm_ok, mut signature_ok) = (false, false);
+    let mut span = None;
+    let mut pos = q_start;
+    for param in url[q_start..q_end].split('&') {
+        if let Some((name, value)) = param.split_once('=') {
+            match name {
+                "X-Amz-Algorithm" => {
+                    algorithms += 1;
+                    algorithm_ok = value == "AWS4-HMAC-SHA256";
+                }
+                "X-Amz-Signature" => {
+                    signatures += 1;
+                    signature_ok = value.len() == 64
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                }
+                "X-Amz-Credential" => {
+                    credentials += 1;
+                    let vs = pos + name.len() + 1;
+                    span = Some((vs, vs + value.len()));
+                }
+                _ => {}
+            }
+        }
+        pos += param.len() + 1;
+    }
+    let (vs, ve) = span?;
+    (algorithms == 1
+        && signatures == 1
+        && credentials == 1
+        && algorithm_ok
+        && signature_ok
+        && credential_scope_is_valid(&url[vs..ve], region))
+    .then_some((vs, ve))
+}
+
+/// `AKIA<16 upper/digit>/<8 digits>/<region>/s3/aws4_request`, after `%2F`
+/// decoding, where `<region>` must equal the host's pinned region. Session
+/// keys are left out: they travel with
+/// `X-Amz-Security-Token`, which is still scrubbed, so the URL breaks anyway.
+fn credential_scope_is_valid(raw: &str, expected_region: &str) -> bool {
+    let decoded = raw.replace("%2F", "/").replace("%2f", "/");
+    if decoded.contains('%') {
+        return false;
+    }
+    let parts: Vec<&str> = decoded.split('/').collect();
+    let [key, date, region, service, terminator] = parts.as_slice() else {
+        return false;
+    };
+    key.len() == 20
+        && key.starts_with("AKIA")
+        && key[4..]
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+        && *region == expected_region
+        && *service == "s3"
+        && *terminator == "aws4_request"
 }
 
 /// The message a refused tool call returns to the model.
@@ -1783,6 +1938,153 @@ mod tests {
         }
         let ident = "re_export_handles_for_v2_runtime";
         assert_eq!(s.scrub(ident).text, ident);
+    }
+
+    // AWS's documented example key ID, split so this file scrubs clean.
+    const AWS_KID: &str = concat!("AKIA", "IOSFODNN7", "EXAMPLE");
+    const SIG: &str = concat!(
+        "0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef"
+    );
+    const TRIPO: &str = "tripo-data.s3.us-west-2.amazonaws.com";
+
+    fn presigned(scheme_host: &str, cred: &str, sig: &str) -> String {
+        format!(
+            "{scheme_host}/creation/up/img/u1/20261211/in.jpg?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential={cred}&X-Amz-Date=20261211T150000Z&X-Amz-Expires=900\
+             &X-Amz-SignedHeaders=host&X-Amz-Signature={sig}"
+        )
+    }
+
+    fn scope(kid: &str) -> String {
+        format!("{kid}%2F20261211%2Fus-west-2%2Fs3%2Faws4_request")
+    }
+
+    #[test]
+    fn presigned_tripo_url_keeps_its_credential() {
+        let s = scrubber(&[]);
+        let host = format!("https://{TRIPO}");
+        for cred in [
+            scope(AWS_KID),
+            format!("{AWS_KID}/20261211/us-west-2/s3/aws4_request"),
+        ] {
+            let url = presigned(&host, &cred, SIG);
+            let text = format!("{{\"upload_url\": \"{url}\", \"expires_in\": 900}}");
+            let r = s.scrub(&text);
+            assert_eq!((r.text.as_str(), r.total()), (text.as_str(), 0));
+        }
+        // Host comparison ignores case.
+        let url = presigned(
+            "https://Tripo-Data.S3.us-west-2.amazonaws.com",
+            &scope(AWS_KID),
+            SIG,
+        );
+        assert_eq!(s.scrub(&url).text, url);
+    }
+
+    /// Each of these must lose the key ID exactly as before the exemption.
+    #[test]
+    fn presigned_exemption_refuses_lookalikes() {
+        let s = scrubber(&[]);
+        let ok_host = format!("https://{TRIPO}");
+        let cases = [
+            // Smuggling: something other than a key scope in the slot.
+            presigned(&ok_host, GHP, SIG),
+            presigned(&ok_host, &format!("{AWS_KID}%2F{GHP}"), SIG),
+            presigned(
+                &ok_host,
+                &format!("{AWS_KID}%2F20261211%2Fus-west-2%2Fs3"),
+                SIG,
+            ),
+            presigned(&ok_host, &format!("{AWS_KID}%3A{}", scope("")), SIG),
+            // A region other than the host's pinned one, including a long
+            // lowercase string that would otherwise ride through unscanned.
+            presigned(
+                &ok_host,
+                &format!("{AWS_KID}%2F20261211%2Fus-east-1%2Fs3%2Faws4_request"),
+                SIG,
+            ),
+            presigned(
+                &ok_host,
+                &format!(
+                    "{AWS_KID}%2F20261211%2F{}%2Fs3%2Faws4_request",
+                    "exfiltratedsecretvaluegoeshere0123456789".repeat(3)
+                ),
+                SIG,
+            ),
+            // A `?` that sits in the fragment does not start the query.
+            presigned(&ok_host, &scope(AWS_KID), SIG).replacen("/creation", "/creation#frag", 1),
+            // Host tricks.
+            presigned(
+                &format!("https://{TRIPO}@evil.example.com"),
+                &scope(AWS_KID),
+                SIG,
+            ),
+            presigned(&format!("https://{TRIPO}:443"), &scope(AWS_KID), SIG),
+            presigned(
+                &format!("https://{TRIPO}.evil.example.com"),
+                &scope(AWS_KID),
+                SIG,
+            ),
+            presigned("https://s3.amazonaws.com", &scope(AWS_KID), SIG),
+            presigned(&format!("http://{TRIPO}"), &scope(AWS_KID), SIG),
+            // Signature and algorithm checks.
+            presigned(&ok_host, &scope(AWS_KID), "not-a-signature"),
+            presigned(&ok_host, &scope(AWS_KID), &SIG.to_uppercase()),
+            presigned(&ok_host, &scope(AWS_KID), &SIG[..63]),
+            presigned(&ok_host, &scope(AWS_KID), SIG).replace("AWS4-HMAC-SHA256", "AWS4-HMAC-SHA1"),
+            // A second credential in the same URL.
+            format!(
+                "{}&X-Amz-Credential={}",
+                presigned(&ok_host, &scope(AWS_KID), SIG),
+                scope(AWS_KID)
+            ),
+        ];
+        for url in cases {
+            let r = s.scrub(&url);
+            assert!(!r.text.contains(AWS_KID), "kept the key ID in: {url}");
+            assert!(r.total() >= 1, "{url}");
+        }
+    }
+
+    #[test]
+    fn presigned_exemption_covers_only_the_allowed_url() {
+        let s = scrubber(&[]);
+        let good = presigned(&format!("https://{TRIPO}"), &scope(AWS_KID), SIG);
+        let bad = presigned(
+            "https://other-bucket.s3.amazonaws.com",
+            &scope(AWS_KID),
+            SIG,
+        );
+        let text = format!("{good}\n{bad}\nAWS_ACCESS_KEY_ID {AWS_KID}");
+        let r = s.scrub(&text);
+        let lines: Vec<&str> = r.text.lines().collect();
+        assert_eq!(lines[0], good);
+        assert!(!lines[1].contains(AWS_KID), "{}", lines[1]);
+        assert!(!lines[2].contains(AWS_KID), "{}", lines[2]);
+    }
+
+    /// Pass 1 runs first: a key ID we hold is replaced even inside an
+    /// allowed URL.
+    #[test]
+    fn presigned_exemption_never_overrides_known_secrets() {
+        let s = scrubber(&[AWS_KID]);
+        let url = presigned(&format!("https://{TRIPO}"), &scope(AWS_KID), SIG);
+        let r = s.scrub(&url);
+        assert!(!r.text.contains(AWS_KID), "{}", r.text);
+        assert_eq!(r.known, 1);
+    }
+
+    /// Text that already holds a placeholder character gets no exemption, so
+    /// it cannot forge one.
+    #[test]
+    fn presigned_exemption_fails_closed_on_placeholder_chars() {
+        let s = scrubber(&[]);
+        let url = presigned(&format!("https://{TRIPO}"), &scope(AWS_KID), SIG);
+        let text = format!("{url} {PROTECT_OPEN}0{PROTECT_CLOSE}");
+        let r = s.scrub(&text);
+        assert!(!r.text.contains(AWS_KID), "{}", r.text);
+        assert!(r.text.ends_with(&format!("{PROTECT_OPEN}0{PROTECT_CLOSE}")));
     }
 
     /// False-positive survey, run by hand:
