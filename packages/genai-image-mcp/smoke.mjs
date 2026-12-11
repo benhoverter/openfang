@@ -6,7 +6,10 @@
 //   * complexity/quality on a Gemini model are refused, not ignored
 //   * bad complexity/quality values and unsupported aspects on OpenAI models are refused
 //   * an OpenAI model with no OPENAI_API_KEY is refused (second spawn, key unset)
-// Also unit-tests the OpenAI cost estimator by importing the module.
+//   * Seedream/Seedance option, aspect, duration and task gates refuse bad input
+//   * fal models with no FALAI_API_KEY are refused (second spawn, key unset)
+// Also unit-tests the OpenAI cost estimator, the Seedream size table and the
+// fal URL guards (key host, media host allowlist) by importing the module.
 // Run: node smoke.mjs   (dummy keys so the gates — not the key checks — are what fire)
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -40,12 +43,21 @@ const refusedWith = (r, re) => {
   const text = r?.result?.content?.[0]?.text || r?.error?.message || "";
   return (r?.result?.isError === true || r?.error !== undefined) && re.test(text);
 };
+const videoCall = (id, extra) => ({
+  jsonrpc: "2.0",
+  id,
+  method: "tools/call",
+  params: {
+    name: "generate_video",
+    arguments: { prompt: "a cat", agent_name: "smoke-test", confirmed: true, ...extra },
+  },
+});
 
 const checks = [];
 
-// ---- spawn 1: both keys set to dummies ----
+// ---- spawn 1: all keys set to dummies ----
 const byId = await runServer(
-  { ...process.env, GEMINI_API_KEY: "dummy", OPENAI_API_KEY: "dummy" },
+  { ...process.env, GEMINI_API_KEY: "dummy", OPENAI_API_KEY: "dummy", FALAI_API_KEY: "dummy" },
   [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/list" },
@@ -60,6 +72,17 @@ const byId = await runServer(
     imageCall(11, { model: "flare", quality: "max" }),
     imageCall(12, { model: "flare", aspect_ratio: "16:9" }),
     imageCall(13, { model: "gpt-image-2.6-sunburst", aspect_ratio: "4:5" }),
+    imageCall(14, { model: "seedream", complexity: "low" }),
+    videoCall(15, { model: "veo" }),
+    videoCall(16, { duration: 5 }), // default model is omni
+    videoCall(17, { model: "seedance", duration: 15 }),
+    videoCall(18, { model: "seedance-fast", duration: 3 }),
+    videoCall(19, { model: "seedance", duration: "5" }),
+    videoCall(20, { model: "seedance", aspect_ratio: "2:3" }),
+    videoCall(21, { model: "seedance-fast", task: "reference_to_video" }),
+    videoCall(22, { model: "seedance", task: "image_to_video" }),
+    videoCall(23, { model: "seedance-fast", delivery: "uri" }),
+    { jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "generate_video", arguments: { prompt: "a cat", model: "seedance" } } },
   ]
 );
 const tools = byId(2)?.result?.tools || [];
@@ -73,7 +96,13 @@ const props = tools.find((t) => t.name === "generate_image")?.inputSchema?.prope
 checks.push([
   "generate_image advertises model allowlist",
   JSON.stringify((props.model?.enum || []).slice().sort()) ===
-    JSON.stringify(["flare", "flash-lite", "nb2.1", "nb3", "nbpro", "sunburst"]),
+    JSON.stringify(["flare", "flash-lite", "nb2.1", "nb3", "nbpro", "seedream", "sunburst"]),
+]);
+const vprops = videoTool?.inputSchema?.properties || {};
+checks.push([
+  "generate_video advertises model allowlist",
+  JSON.stringify((vprops.model?.enum || []).slice().sort()) ===
+    JSON.stringify(["omni", "seedance", "seedance-fast"]),
 ]);
 checks.push(["complexity enum is low|medium|high", JSON.stringify(props.complexity?.enum) === JSON.stringify(["low", "medium", "high"])]);
 checks.push(["quality enum is low|medium|high|auto", JSON.stringify(props.quality?.enum) === JSON.stringify(["low", "medium", "high", "auto"])]);
@@ -88,15 +117,33 @@ checks.push(['complexity "extreme" refused', refusedWith(byId(10), /invalid comp
 checks.push(['quality "max" refused', refusedWith(byId(11), /invalid quality/)]);
 checks.push(["flare 16:9 refused", refusedWith(byId(12), /not supported by gpt-image-2\.6-flare/)]);
 checks.push(["sunburst by full id 4:5 refused", refusedWith(byId(13), /not supported by gpt-image-2\.6-sunburst/)]);
+checks.push(["complexity on seedream refused", refusedWith(byId(14), /only to OpenAI models/)]);
+checks.push(['video model "veo" refused', refusedWith(byId(15), /invalid model/)]);
+checks.push(["duration on omni refused", refusedWith(byId(16), /duration applies only to seedance/)]);
+checks.push(["seedance duration 15 refused (cap 10)", refusedWith(byId(17), /invalid duration/)]);
+checks.push(["seedance duration 3 refused", refusedWith(byId(18), /invalid duration/)]);
+checks.push(['seedance duration "5" (string) refused', refusedWith(byId(19), /invalid duration/)]);
+checks.push(["seedance 2:3 refused", refusedWith(byId(20), /invalid aspect_ratio/)]);
+checks.push(["seedance reference_to_video refused", refusedWith(byId(21), /invalid task for seedance/)]);
+checks.push(["seedance image_to_video w/o reference refused", refusedWith(byId(22), /needs a reference_image/)]);
+checks.push(["delivery on seedance refused", refusedWith(byId(23), /delivery applies only to omni/)]);
+checks.push(["seedance confirm-gate refuses w/o confirmed", refusedWith(byId(24), /confirmed:true/)]);
 
-// ---- spawn 2: OPENAI_API_KEY unset (fail closed before egress) ----
+// ---- spawn 2: OPENAI_API_KEY and FALAI_API_KEY unset (fail closed before egress) ----
 const noKeyEnv = { ...process.env, GEMINI_API_KEY: "dummy" };
 delete noKeyEnv.OPENAI_API_KEY;
-const byId2 = await runServer(noKeyEnv, [imageCall(1, { model: "flare", quality: "low" })]);
+delete noKeyEnv.FALAI_API_KEY;
+const byId2 = await runServer(noKeyEnv, [
+  imageCall(1, { model: "flare", quality: "low" }),
+  imageCall(2, { model: "seedream" }),
+  videoCall(3, { model: "seedance-fast" }),
+]);
 checks.push(["openai model without key refused", refusedWith(byId2(1), /OPENAI_API_KEY not set/)]);
+checks.push(["seedream without key refused", refusedWith(byId2(2), /FALAI_API_KEY not set/)]);
+checks.push(["seedance without key refused", refusedWith(byId2(3), /FALAI_API_KEY not set/)]);
 
 // ---- cost estimator (imported; module stays inert when not main) ----
-const { estimateOpenAICostUSD: est } = await import(serverPath);
+const { estimateOpenAICostUSD: est, seedreamSize, falQueueUrl, fetchFalMedia } = await import(serverPath);
 checks.push(["no usage -> null", est(undefined) === null && est(null) === null]);
 checks.push([
   "full breakdown priced per modality",
@@ -114,6 +161,53 @@ checks.push([
   est({ input_tokens: 50, output_tokens: 50, total_tokens: 100 }) === 0.0019,
 ]);
 checks.push(["garbage counts price as zero", est({ input_tokens: -5, output_tokens: "x" }) === 0]);
+
+// ---- seedream sizes: every allowlisted aspect inside fal's pixel and ratio bounds ----
+const ASPECTS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"];
+checks.push([
+  "seedream size valid for every aspect",
+  ASPECTS.every((a) => {
+    const { width, height } = seedreamSize(a);
+    const [w, h] = a.split(":").map(Number);
+    const area = width * height;
+    return (
+      width % 16 === 0 && height % 16 === 0 &&
+      area >= 921600 && area <= 8294400 &&
+      Math.abs(width / height - w / h) < 0.02
+    );
+  }),
+]);
+
+// ---- fal URL guards: refused before any fetch ----
+const throws = (fn, re) => {
+  try {
+    fn();
+    return false;
+  } catch (e) {
+    return re.test(e.message);
+  }
+};
+const rejects = async (p, re) => {
+  try {
+    await p;
+    return false;
+  } catch (e) {
+    return re.test(e.message);
+  }
+};
+checks.push(["queue url on fal host accepted", falQueueUrl("https://queue.fal.run/bytedance/x/requests/1", "s") === "https://queue.fal.run/bytedance/x/requests/1"]);
+checks.push(["queue url on foreign host refused", throws(() => falQueueUrl("https://evil.example/x", "status"), /unexpected status url/)]);
+checks.push(["queue url on look-alike host refused", throws(() => falQueueUrl("https://queue.fal.run.evil.example/x", "status"), /unexpected/)]);
+checks.push(["queue url missing refused", throws(() => falQueueUrl(undefined, "response"), /unexpected response url/)]);
+checks.push([
+  "data URI media decoded",
+  (await fetchFalMedia("data:image/png;base64," + Buffer.from("png!").toString("base64"))).toString() === "png!",
+]);
+checks.push(["non-base64 data URI refused", await rejects(fetchFalMedia("data:image/png,raw"), /malformed data URI/)]);
+checks.push(["media on foreign host refused", await rejects(fetchFalMedia("https://evil.example/v.mp4"), /not allowlisted/)]);
+checks.push(["media on look-alike host refused", await rejects(fetchFalMedia("https://fal.media.evil.example/v.mp4"), /not allowlisted/)]);
+checks.push(["media over plain http refused", await rejects(fetchFalMedia("http://v3b.fal.media/v.mp4"), /not allowlisted/)]);
+checks.push(["missing media url refused", await rejects(fetchFalMedia(undefined), /no media url/)]);
 
 let ok = true;
 for (const [label, pass] of checks) {

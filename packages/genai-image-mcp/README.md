@@ -2,7 +2,8 @@
 
 Zero-dependency Node (>=18) MCP stdio server exposing `generate_image` and
 `generate_video` against the Gemini API, plus OpenAI's Images API for
-`generate_image`. Agents see it as
+`generate_image` and fal's queue API for ByteDance Seedream (images) and
+Seedance (video). Agents see it as
 `mcp_genai_image_generate_image` / `mcp_genai_image_generate_video`.
 
 This directory is the **source of truth**. The daemon runs a deployed copy at
@@ -23,6 +24,8 @@ Never edit the deployed copy directly; it drifts from this one silently.
 - `OPENAI_API_KEY` — required for the `sunburst` and `flare` models; same rules.
   The daemon clears the MCP child's env, so the var must be in this server's
   `env` list in `config.toml`.
+- `FALAI_API_KEY` — required for `seedream`, `seedance` and `seedance-fast`;
+  same rules, and it must be in the same `env` list.
 - `HOME` (or `OPENFANG_OUTPUT_ROOT`) — output lands under
   `~/.openfang/workspaces/<agent_name>/output/genai-{images,videos}/`.
 
@@ -38,6 +41,7 @@ Never edit the deployed copy directly; it drifts from this one silently.
 | `flash-lite` | `gemini-3.1-flash-lite-image` | 3.4¢ (1K only) |
 | `sunburst` | `gpt-image-2.6-sunburst` | token-billed |
 | `flare` | `gpt-image-2.6-flare` | token-billed |
+| `seedream` | `bytedance/seedream/v5.5` (fal) | ~5.25¢ |
 
 For Gemini, `n` (1–4) makes one API call per image, so it multiplies the price.
 
@@ -55,3 +59,32 @@ Pricing is per token, the same for both: $8/M image input, $30/M image output,
 $5/M text input. Each call logs one stderr line starting `openai-usage` with
 the response's `usage` block and an estimated cost (`est_usd`); the tool result
 carries the same fields.
+
+`seedream` goes through fal's queue (`/text-to-image`, or `/edit` with a
+`reference_image`). It accepts every listed aspect and is always sent an
+explicit ~4MP size. `complexity` and `quality` are refused. Images come back
+inline (`sync_mode`), so nothing is fetched from fal's CDN.
+
+## Video models
+
+`generate_video` takes an optional `model`; `confirmed: true` is required for all.
+
+| `model` | Model ID | ~Price at 720p |
+|---|---|---|
+| `omni` (default) | `gemini-omni-flash-preview` | $0.80 / clip |
+| `seedance-fast` | `bytedance/seedance-2.0/fast` (fal) | $0.2419 / s |
+| `seedance` | `bytedance/seedance-2.0` (fal) | $0.3034 / s |
+
+Seedance takes `duration` (integer 4–10 s, default 5; fal allows 15, capped
+here to fit the ~95 s poll budget), aspects 21:9, 16:9, 4:3, 1:1, 3:4 and
+9:16, and `task` `text_to_video` or `image_to_video` (with a
+`reference_image`). `delivery` and `reference_to_video` are omni-only and
+refused. Clips include generated audio at no extra cost.
+
+fal calls send the key only to `queue.fal.run`; the status, result and cancel
+URLs fal returns are checked against that host first. The finished video is
+downloaded keyless from `*.fal.media` over https, capped at 200 MB. A job that
+runs past the poll budget gets a best-effort cancel, and the error names the
+fal request id (a job already running may still bill). Each fal call logs one
+`fal-usage` stderr line with the list-price `est_usd`, the request id and
+timings; fal returns no usage block.
