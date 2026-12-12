@@ -124,6 +124,9 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     // Privileged-deny (sends workspace bytes off the machine); inert without
     // `[[upload_targets]]` in the caller's manifest.
     "file_upload",
+    // Privileged-deny: fetches from the shared presigned-S3 host list and
+    // writes into the workspace.
+    "file_download",
     // Privileged-deny: spawns ffmpeg/whisper and writes into the workspace.
     "video_digest",
 ];
@@ -2554,21 +2557,23 @@ mod tests {
         // goes 9 -> 10 and `DEFAULT_ALLOWED` stays at 28.
         // video_digest: 38 -> 39. Privileged-deny, so `PRIVILEGED_DEFAULT_DENY`
         // goes 10 -> 11 and `DEFAULT_ALLOWED` stays at 28.
-        assert_eq!(ALLOWED_TOOLS.len(), 39, "ALLOWED_TOOLS surface cardinality");
+        // file_download: 39 -> 40. Privileged-deny, so `PRIVILEGED_DEFAULT_DENY`
+        // goes 11 -> 12 and `DEFAULT_ALLOWED` stays at 28.
+        assert_eq!(ALLOWED_TOOLS.len(), 40, "ALLOWED_TOOLS surface cardinality");
         assert_eq!(
             built_in_tools().len(),
-            39,
+            40,
             "built_in_tools() advertise surface cardinality"
         );
         assert_eq!(
             PRIVILEGED_DEFAULT_DENY.len(),
-            11,
-            "PRIVILEGED_DEFAULT_DENY cardinality (agent lifecycle x4 + browser click/type/screenshot/run_js/back + file_upload + video_digest)"
+            12,
+            "PRIVILEGED_DEFAULT_DENY cardinality (agent lifecycle x4 + browser click/type/screenshot/run_js/back + file_upload + file_download + video_digest)"
         );
         assert_eq!(
             DEFAULT_ALLOWED.len(),
             28,
-            "DEFAULT_ALLOWED bridge-default cardinality (39 − 11 privileged)"
+            "DEFAULT_ALLOWED bridge-default cardinality (40 − 12 privileged)"
         );
     }
 

@@ -317,6 +317,50 @@ fn file_upload_is_privileged_and_workspace_scoped() {
     ));
 }
 
+// ---- file_download -------------------------------------------------------------
+
+#[test]
+fn both_tool_surfaces_serve_the_same_file_download_tool() {
+    assert_eq!(
+        openfang_mcp_bridge::FILE_DOWNLOAD_DESCRIPTION,
+        openfang_runtime::tool_runner::FILE_DOWNLOAD_DESCRIPTION,
+        "the bridge's file_download description has drifted from the runtime's"
+    );
+    let runtime = openfang_runtime::tool_runner::builtin_tool_definitions()
+        .into_iter()
+        .find(|d| d.name == "file_download")
+        .expect("the runtime defines file_download");
+    let bridge = openfang_mcp_bridge::built_in_tools()
+        .into_iter()
+        .find(|t| t.name == "file_download")
+        .expect("the bridge advertises file_download");
+    assert_eq!(
+        runtime.input_schema,
+        openfang_runtime::tool_runner::file_download_input_schema()
+    );
+    assert_eq!(
+        serde_json::to_value(&*bridge.input_schema).unwrap(),
+        runtime.input_schema,
+        "the bridge's hand-copied file_download schema has drifted from the runtime's"
+    );
+}
+
+/// file_download brings outside bytes into the workspace. It must be
+/// dispatchable, workspace-scoped, privileged, never read-only, and reserved
+/// against MCP shadowing.
+#[test]
+fn file_download_is_privileged_and_workspace_scoped() {
+    assert!(openfang_api::bridge_ipc::ALLOWED_TOOLS.contains(&"file_download"));
+    assert!(openfang_mcp_bridge::PRIVILEGED_DEFAULT_DENY.contains(&"file_download"));
+    assert!(!openfang_mcp_bridge::DEFAULT_ALLOWED.contains(&"file_download"));
+    assert!(openfang_runtime::tool_runner::FS_SANDBOXED_TOOLS.contains(&"file_download"));
+    assert!(!openfang_types::turn::READ_ONLY_TOOLS.contains(&"file_download"));
+    assert!(openfang_runtime::mcp::RESERVED_BUILTIN_NAMES.contains(&"file_download"));
+    assert!(openfang_types::tool_compat::is_known_openfang_tool(
+        "file_download"
+    ));
+}
+
 #[test]
 fn both_tool_surfaces_serve_the_same_video_digest_tool() {
     let runtime = openfang_runtime::tool_runner::builtin_tool_definitions()

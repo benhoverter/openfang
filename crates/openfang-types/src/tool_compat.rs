@@ -66,6 +66,7 @@ pub fn is_known_openfang_tool(name: &str) -> bool {
             | "file_grep"
             | "image_read"
             | "file_upload"
+            | "file_download"
             | "create_directory"
             | "shell_exec"
             | "web_search"

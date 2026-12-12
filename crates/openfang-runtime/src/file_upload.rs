@@ -3,10 +3,20 @@
 //!
 //! This is a new way for bytes to leave the machine, so it is narrow by
 //! construction. It does one request shape (PUT the file as the raw body to a
-//! URL under a configured prefix) and nothing else: no custom headers, no
-//! request bodies the agent writes, no GETs, no response bodies returned. The
-//! targets live only in the manifest; the agent supplies a URL, and the URL
-//! must fall under one of them.
+//! URL under a configured prefix) and nothing else: no request bodies the agent
+//! writes, no GETs, no response bodies returned. The targets live only in the
+//! manifest; the agent supplies a URL, and the URL must fall under one of them.
+//!
+//! **Extra headers, presigned S3 hosts only.** Some presigners sign headers
+//! into the URL (Tripo signs `If-None-Match` and `X-Amz-Meta-Owner-User-Id`),
+//! and S3 refuses a PUT that does not send them. The optional `headers` arg
+//! carries those, and only when the URL's host is an exact entry in
+//! [`PRESIGNED_S3_HOSTS`]; on any other host a non-empty `headers` is
+//! refused. The allowlist is `Content-Type` (must equal `content_type`),
+//! `If-None-Match: *` and `X-Amz-Meta-<name>`; the tool sets `Content-Length`
+//! itself. On a refused upload to such a host, S3's error `<Code>` (and a short
+//! `<Message>`) is returned so a signature mismatch is diagnosable; nothing
+//! else from the body is.
 //!
 //! Rules enforced here whatever the manifest says:
 //!
@@ -49,13 +59,14 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
+use openfang_types::secret_scrub::PRESIGNED_S3_HOSTS;
 use openfang_types::upload::{UploadMethod, UploadTarget};
 use reqwest::Url;
 use tracing::{info, warn};
 
 /// Advertised description. Byte-identical to the bridge's copy and pinned
 /// equal by the cross-crate test in `openfang-api`.
-pub const FILE_UPLOAD_DESCRIPTION: &str = "Upload one workspace file to a URL the operator allowed for you in agent.toml ([[upload_targets]]), typically a presigned upload URL another tool just returned. Sends the file's bytes as the body of an HTTP PUT with Content-Type set to content_type, and returns only the HTTP status and ETag, never the response body. Pass the url exactly as you received it: it is sent unchanged, and a URL that is not under an allowed target is refused before anything is read or sent. The file's type is checked from its bytes and must match content_type. Paths resolve through the same file policy as file_read. Treat a presigned URL as a password: do not post it in channels.";
+pub const FILE_UPLOAD_DESCRIPTION: &str = "Upload one workspace file to a URL the operator allowed for you in agent.toml ([[upload_targets]]), typically a presigned upload URL another tool just returned. Sends the file's bytes as the body of an HTTP PUT with Content-Type set to content_type, and returns only the HTTP status and ETag, never the response body. Pass the url exactly as you received it: it is sent unchanged, and a URL that is not under an allowed target is refused before anything is read or sent. If the service that issued a presigned S3 URL lists required headers, pass them in headers (allowed: Content-Type, If-None-Match: *, X-Amz-Meta-*; only for known presigned S3 hosts; Content-Length is set for you). The file's type is checked from its bytes and must match content_type. Paths resolve through the same file policy as file_read. Treat a presigned URL as a password: do not post it in channels.";
 
 /// `file_upload`'s argument schema. Duplicated in the bridge and pinned equal.
 pub fn file_upload_input_schema() -> serde_json::Value {
@@ -64,7 +75,8 @@ pub fn file_upload_input_schema() -> serde_json::Value {
         "properties": {
             "path": { "type": "string", "description": "The workspace file to upload" },
             "url": { "type": "string", "description": "The upload URL, exactly as received (for a presigned URL, the whole string including its query)" },
-            "content_type": { "type": "string", "description": "MIME type of the file, e.g. image/png. Must match the file's bytes and be accepted by the target." }
+            "content_type": { "type": "string", "description": "MIME type of the file, e.g. image/png. Must match the file's bytes and be accepted by the target." },
+            "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional. Extra request headers a presigned S3 URL was signed with, copied from the issuing service (e.g. {\"If-None-Match\": \"*\", \"X-Amz-Meta-Owner-User-Id\": \"123\"}). Only Content-Type, If-None-Match (value *) and X-Amz-Meta-* are accepted, and only for known presigned S3 hosts." }
         },
         "required": ["path", "url", "content_type"]
     })
@@ -74,6 +86,203 @@ pub fn file_upload_input_schema() -> serde_json::Value {
 const UPLOAD_TIMEOUT_SECS: u64 = 300;
 /// Connect phase only.
 const CONNECT_TIMEOUT_SECS: u64 = 15;
+/// Most extra headers one call may carry.
+const MAX_EXTRA_HEADERS: usize = 16;
+/// Longest extra header value.
+const MAX_HEADER_VALUE_LEN: usize = 1024;
+/// How much of an S3 error body is read to find its `<Code>`.
+const S3_ERROR_BODY_CAP: usize = 16 * 1024;
+
+// ---------------------------------------------------------------------------
+// Presigned S3 hosts
+// ---------------------------------------------------------------------------
+
+/// Is `raw` an https URL whose host is exactly an entry of
+/// [`PRESIGNED_S3_HOSTS`]? The authority is cut out the same way the secret
+/// scrubber does it (first `/`, `?` or `#`), and any `@` (userinfo) or `:`
+/// (port) disqualifies it. Callers run [`parse_request_url`] first, so the
+/// string is already canonical.
+pub(crate) fn is_presigned_s3_url(raw: &str) -> bool {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    if authority.is_empty() || authority.contains(['@', ':']) {
+        return false;
+    }
+    PRESIGNED_S3_HOSTS
+        .iter()
+        .any(|(h, _)| h.eq_ignore_ascii_case(authority))
+}
+
+/// Hosts listed for an error message.
+pub(crate) fn presigned_hosts_list() -> String {
+    PRESIGNED_S3_HOSTS
+        .iter()
+        .map(|(h, _)| *h)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Validate the optional `headers` arg. Returns the headers to send beyond
+/// `Content-Type` (which the tool always sets from `content_type`), with
+/// lowercase names. A non-empty `headers` on a host that is not a presigned
+/// S3 host is refused, never silently dropped.
+pub(crate) fn parse_extra_headers(
+    input: &serde_json::Value,
+    presigned: bool,
+    content_type: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let map = match &input["headers"] {
+        serde_json::Value::Null => return Ok(Vec::new()),
+        serde_json::Value::Object(m) => m,
+        _ => {
+            return Err(
+                "'headers' must be an object of name -> string value. Nothing was sent."
+                    .to_string(),
+            )
+        }
+    };
+    if map.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !presigned {
+        return Err(format!(
+            "'headers' is only accepted for presigned S3 URLs on these hosts: {}. \
+             This URL's host is not one of them. Nothing was sent.",
+            presigned_hosts_list()
+        ));
+    }
+    if map.len() > MAX_EXTRA_HEADERS {
+        return Err(format!(
+            "'headers' has {} entries; at most {MAX_EXTRA_HEADERS} are accepted. Nothing was sent.",
+            map.len()
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (name, value) in map {
+        let lower = name.to_ascii_lowercase();
+        let value = value.as_str().ok_or_else(|| {
+            format!("header '{name}' must have a string value. Nothing was sent.")
+        })?;
+        if !seen.insert(lower.clone()) {
+            return Err(format!(
+                "header '{name}' is given more than once (names are case-insensitive). \
+                 Nothing was sent."
+            ));
+        }
+        if value.len() > MAX_HEADER_VALUE_LEN || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return Err(format!(
+                "header '{name}' has a value that is too long or contains a line break, \
+                 control or non-ASCII character. Nothing was sent."
+            ));
+        }
+        match lower.as_str() {
+            "content-type" => {
+                if value.trim().to_ascii_lowercase() != content_type {
+                    return Err(format!(
+                        "header 'Content-Type' ({value}) differs from content_type \
+                         ({content_type}). Nothing was sent."
+                    ));
+                }
+                // Already sent from `content_type`.
+            }
+            "if-none-match" => {
+                if value != "*" {
+                    return Err(
+                        "header 'If-None-Match' is only accepted with the value '*'. \
+                         Nothing was sent."
+                            .to_string(),
+                    );
+                }
+                out.push((lower, value.to_string()));
+            }
+            _ if lower.strip_prefix("x-amz-meta-").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) =>
+            {
+                out.push((lower, value.to_string()));
+            }
+            _ => {
+                return Err(format!(
+                    "header '{name}' is not allowed. Accepted: Content-Type, \
+                     If-None-Match (value *), X-Amz-Meta-<letters, digits, '-'>. \
+                     Content-Length is set by the tool. Nothing was sent."
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `Code` (plus a short, plain `: Message`) from an S3 XML error body. Any
+/// value that does not look like a plain S3 code, and any message that could
+/// carry a URL or signing material, is left out. Never returns other elements
+/// (S3 puts `StringToSign` and `CanonicalRequest` in signature errors).
+pub(crate) fn s3_error_summary(body: &[u8]) -> Option<String> {
+    fn element<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = text.find(&open)? + open.len();
+        let end = text[start..].find(&close)? + start;
+        Some(text[start..end].trim())
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let code = element(text, "Code")?;
+    if code.is_empty() || code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut out = code.to_string();
+    if let Some(msg) = element(text, "Message") {
+        let plain = !msg.is_empty()
+            && msg.len() <= 200
+            && msg.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            && !msg.contains('?')
+            && !msg.contains("://")
+            && !msg.to_ascii_lowercase().contains("x-amz-");
+        if plain {
+            out.push_str(": ");
+            out.push_str(msg);
+        }
+    }
+    Some(out)
+}
+
+/// Read at most `cap` bytes of a response body. Errors end the read early.
+pub(crate) async fn read_body_capped(mut response: reqwest::Response, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while buf.len() < cap {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(cap - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    buf
+}
+
+/// The HTTP client for one pinned request: no proxy, no redirects, https
+/// only, connect and total timeouts.
+pub(crate) fn pinned_client(
+    host: &str,
+    addrs: &[SocketAddr],
+    total_timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(crate::USER_AGENT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .resolve_to_addrs(host.trim_start_matches('[').trim_end_matches(']'), addrs)
+        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(std::time::Duration::from_secs(total_timeout_secs))
+        .build()
+        .map_err(|e| format!("could not build the HTTP client: {}", e.without_url()))
+}
 
 // ---------------------------------------------------------------------------
 // Redaction
@@ -115,7 +324,7 @@ pub(crate) fn parse_request_url(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw).map_err(|e| format!("'{shown}' is not a valid URL ({e})"))?;
     if url.scheme() != "https" {
         return Err(format!(
-            "'{shown}' is not https. file_upload only sends over https."
+            "'{shown}' is not https. Only https URLs are accepted."
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
@@ -283,7 +492,7 @@ pub(crate) fn is_forbidden_ip(ip: &IpAddr) -> bool {
 
 /// Resolve `host` and refuse if ANY address is forbidden. The returned list
 /// is what the request is pinned to.
-async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+pub(crate) async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = if let Ok(ip) = bare.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -299,7 +508,7 @@ async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String
     if let Some(bad) = addrs.iter().find(|a| is_forbidden_ip(&a.ip())) {
         return Err(format!(
             "{bare} resolves to {}, a loopback, private, link-local or metadata \
-             address. Uploads only go to public hosts. Nothing was sent.",
+             address. Transfers only go to public hosts. Nothing was sent.",
             bad.ip()
         ));
     }
@@ -514,6 +723,8 @@ pub(crate) async fn run(
     match target.method {
         UploadMethod::Put => {}
     }
+    let presigned = is_presigned_s3_url(raw_url);
+    let extra_headers = parse_extra_headers(input, presigned, &content_type)?;
 
     let max = target.effective_max_bytes();
     let bytes = read_no_follow(resolved, max)
@@ -554,25 +765,16 @@ pub(crate) async fn run(
     let host = url.host_str().unwrap_or_default().to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs = resolve_public(&host, port).await?;
-
-    let client = reqwest::Client::builder()
-        .user_agent(crate::USER_AGENT)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
-        .resolve_to_addrs(host.trim_start_matches('[').trim_end_matches(']'), &addrs)
-        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .timeout(std::time::Duration::from_secs(UPLOAD_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| format!("could not build the HTTP client: {}", e.without_url()))?;
+    let client = pinned_client(&host, &addrs, UPLOAD_TIMEOUT_SECS)?;
 
     let size = bytes.len();
-    let sent = client
+    let mut request = client
         .put(url.clone())
-        .header(reqwest::header::CONTENT_TYPE, content_type.as_str())
-        .body(bytes)
-        .send()
-        .await;
+        .header(reqwest::header::CONTENT_TYPE, content_type.as_str());
+    for (name, value) in &extra_headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let sent = request.body(bytes).send().await;
 
     let response = match sent {
         Ok(r) => r,
@@ -601,8 +803,14 @@ pub(crate) async fn run(
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(128).collect::<String>());
-    // Body deliberately dropped unread.
-    drop(response);
+    // Body dropped unread, except an S3 error body on a presigned host, which
+    // is read (capped) only to pull out its <Code>.
+    let s3_error = if presigned && !status.is_success() {
+        s3_error_summary(&read_body_capped(response, S3_ERROR_BODY_CAP).await)
+    } else {
+        drop(response);
+        None
+    };
 
     info!(
         target: "file_upload.audit",
@@ -613,6 +821,8 @@ pub(crate) async fn run(
         bytes = size,
         %sha256,
         status = status.as_u16(),
+        extra_headers = extra_headers.len(),
+        s3_code = s3_error.as_deref().unwrap_or(""),
         outcome = if status.is_success() { "uploaded" } else { "http_error" },
         "file_upload"
     );
@@ -624,6 +834,14 @@ pub(crate) async fn run(
              upload target '{}' at {shown}: HTTP {}{etag_note}. The response body is \
              not returned.",
             target.name,
+            status.as_u16()
+        ))
+    } else if let Some(s3) = s3_error {
+        Err(format!(
+            "upload of '{raw_path}' to {shown} was refused: HTTP {}{etag_note}, S3 error \
+             {s3}. SignatureDoesNotMatch usually means a header the URL was signed \
+             with was not sent (pass it in headers) or differs; AccessDenied or \
+             expiry means get a fresh URL.",
             status.as_u16()
         ))
     } else {
@@ -1062,5 +1280,175 @@ mod tests {
         .await
         .unwrap_err();
         assert!(e.contains("public hosts"), "{e}");
+    }
+
+    // ---- presigned hosts and extra headers ----------------------------------
+
+    const TRIPO: &str = "https://tripo-data.s3.us-west-2.amazonaws.com/creation/up/img/1/2/in.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=00";
+
+    #[test]
+    fn presigned_host_must_match_exactly() {
+        assert!(is_presigned_s3_url(TRIPO));
+        for bad in [
+            "http://tripo-data.s3.us-west-2.amazonaws.com/a",
+            "https://u@tripo-data.s3.us-west-2.amazonaws.com/a",
+            "https://tripo-data.s3.us-west-2.amazonaws.com:443/a",
+            "https://tripo-data.s3.us-west-2.amazonaws.com.evil.com/a",
+            "https://x.tripo-data.s3.us-west-2.amazonaws.com/a",
+            "https://other.s3.us-west-2.amazonaws.com/a",
+            "https:///a",
+        ] {
+            assert!(!is_presigned_s3_url(bad), "{bad} must not count");
+        }
+    }
+
+    fn hdrs(v: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "headers": v })
+    }
+
+    #[test]
+    fn tripo_headers_are_accepted() {
+        let got = parse_extra_headers(
+            &hdrs(serde_json::json!({
+                "Content-Type": "image/png",
+                "If-None-Match": "*",
+                "X-Amz-Meta-Owner-User-Id": "2251799815549034"
+            })),
+            true,
+            "image/png",
+        )
+        .unwrap();
+        assert_eq!(
+            got.len(),
+            2,
+            "Content-Type is sent from content_type, not twice"
+        );
+        assert!(got.contains(&("if-none-match".into(), "*".into())));
+        assert!(got.contains(&("x-amz-meta-owner-user-id".into(), "2251799815549034".into())));
+    }
+
+    #[test]
+    fn absent_or_empty_headers_change_nothing_on_any_host() {
+        for input in [serde_json::json!({}), hdrs(serde_json::json!({}))] {
+            assert!(parse_extra_headers(&input, false, "image/png")
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn headers_on_a_non_presigned_host_are_refused_not_ignored() {
+        let e = parse_extra_headers(
+            &hdrs(serde_json::json!({ "If-None-Match": "*" })),
+            false,
+            "image/png",
+        )
+        .unwrap_err();
+        assert!(e.contains("only accepted for presigned S3"), "{e}");
+    }
+
+    #[test]
+    fn disallowed_headers_are_refused() {
+        for (name, value) in [
+            ("Content-Length", "5"),
+            ("Host", "evil.example"),
+            ("Authorization", "AWS4-HMAC-SHA256 x"),
+            ("X-Amz-Security-Token", "t"),
+            ("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD"),
+            ("X-Amz-Meta-", "empty suffix"),
+            ("X-Amz-Meta-a_b", "underscore"),
+            ("X-Amz-Meta-a.b", "dot"),
+            ("Cookie", "a=b"),
+            ("If-None-Match", "\"etag\""),
+            ("Content-Type", "image/jpeg"),
+        ] {
+            let r =
+                parse_extra_headers(&hdrs(serde_json::json!({ name: value })), true, "image/png");
+            assert!(r.is_err(), "{name}: {value} must be refused");
+        }
+    }
+
+    #[test]
+    fn header_values_with_line_breaks_or_controls_are_refused() {
+        let long = "x".repeat(1025);
+        for value in [
+            "a\r\nX-Evil: 1",
+            "a\nb",
+            "a\u{0}b",
+            "caf\u{e9}",
+            long.as_str(),
+        ] {
+            let r = parse_extra_headers(
+                &hdrs(serde_json::json!({ "X-Amz-Meta-Owner-User-Id": value })),
+                true,
+                "image/png",
+            );
+            assert!(r.is_err(), "{value:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn case_insensitive_duplicate_names_are_refused() {
+        let e = parse_extra_headers(
+            &hdrs(serde_json::json!({ "X-Amz-Meta-Id": "1", "x-amz-meta-id": "2" })),
+            true,
+            "image/png",
+        )
+        .unwrap_err();
+        assert!(e.contains("more than once"), "{e}");
+    }
+
+    #[test]
+    fn non_object_or_non_string_headers_are_refused() {
+        assert!(parse_extra_headers(&hdrs(serde_json::json!(["a"])), true, "image/png").is_err());
+        assert!(parse_extra_headers(&hdrs(serde_json::json!("a: b")), true, "image/png").is_err());
+        assert!(parse_extra_headers(
+            &hdrs(serde_json::json!({ "If-None-Match": 1 })),
+            true,
+            "image/png"
+        )
+        .is_err());
+    }
+
+    /// A refused header stops the call before the file is read: the file
+    /// here does not exist, and the error is the header's, not the path's.
+    #[tokio::test]
+    async fn a_bad_header_refuses_before_any_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = "https://tripo-data.s3.us-west-2.amazonaws.com/creation/";
+        let input = serde_json::json!({
+            "path": "missing.png", "url": TRIPO, "content_type": "image/png",
+            "headers": { "Authorization": "x" }
+        });
+        let root = dir.path().canonicalize().unwrap();
+        let e = run(
+            &input,
+            "missing.png",
+            &root.join("missing.png"),
+            &[target(prefix)],
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("is not allowed"), "{e}");
+    }
+
+    #[test]
+    fn s3_error_summary_returns_only_code_and_a_plain_message() {
+        let body = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>SignatureDoesNotMatch</Code><Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId><StringToSign>AWS4-HMAC-SHA256 secret-ish</StringToSign><CanonicalRequest>PUT /x X-Amz-Signature=abc</CanonicalRequest></Error>"#;
+        let s = s3_error_summary(body).unwrap();
+        assert!(
+            s.starts_with("SignatureDoesNotMatch: The request signature"),
+            "{s}"
+        );
+        assert!(!s.contains("AKIA") && !s.contains("StringToSign") && !s.contains("abc"));
+
+        // A message that could carry a URL or signing text is dropped.
+        let body = b"<Error><Code>AccessDenied</Code><Message>see https://x/?X-Amz-Signature=1</Message></Error>";
+        assert_eq!(s3_error_summary(body).unwrap(), "AccessDenied");
+        // A code that is not a plain S3 code is not echoed at all.
+        assert!(s3_error_summary(b"<Error><Code>a b\nc</Code></Error>").is_none());
+        assert!(s3_error_summary(b"not xml").is_none());
     }
 }

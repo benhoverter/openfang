@@ -46,6 +46,8 @@ pub const FS_SANDBOXED_TOOLS: &[&str] = &[
     "file_convert",
     // Reads a workspace file to send it; the path is file_read's.
     "file_upload",
+    // Writes a fetched file into the workspace; the path is file_write's.
+    "file_download",
     // Reads its input like file_read and writes only inside the workspace.
     "video_digest",
 ];
@@ -1114,6 +1116,19 @@ pub async fn execute_tool(
             .await
         }
 
+        // Fetch one presigned S3 object into the workspace. Hosts are the
+        // shared PRESIGNED_S3_HOSTS list; the path is file_write's.
+        "file_download" => {
+            tool_file_download(
+                input,
+                workspace_root,
+                file_policy,
+                prevalidated_path.as_deref(),
+                caller_agent_id,
+            )
+            .await
+        }
+
         // Local video/audio digest (ffmpeg + whisper.cpp). The input path is
         // file_read's (pre-pass + prevalidation); outputs stay in the workspace.
         "video_digest" => {
@@ -1599,6 +1614,7 @@ pub fn image_read_input_schema() -> serde_json::Value {
     })
 }
 
+pub use crate::file_download::{file_download_input_schema, FILE_DOWNLOAD_DESCRIPTION};
 /// `file_upload`'s advertised description and schema. Defined beside the tool
 /// in [`crate::file_upload`]; re-exported here so the cross-crate drift test
 /// finds them where it finds the other tools'.
@@ -1677,6 +1693,11 @@ pub fn builtin_tool_definitions() -> Vec<ToolDefinition> {
             name: "file_upload".to_string(),
             description: FILE_UPLOAD_DESCRIPTION.to_string(),
             input_schema: file_upload_input_schema(),
+        },
+        ToolDefinition {
+            name: "file_download".to_string(),
+            description: FILE_DOWNLOAD_DESCRIPTION.to_string(),
+            input_schema: file_download_input_schema(),
         },
         ToolDefinition {
             name: "video_digest".to_string(),
@@ -2639,7 +2660,7 @@ fn fs_tool_single_path<'a>(
         "file_read" | "file_list" | "file_grep" | "image_read" | "file_upload" | "video_digest" => {
             false
         }
-        "file_write" | "create_directory" => true,
+        "file_write" | "create_directory" | "file_download" => true,
         _ => return None,
     };
     input["path"].as_str().map(|p| (needs_write, p))
@@ -3090,6 +3111,33 @@ async fn tool_file_upload(
     let resolved = resolve_file_path(raw_path, workspace_root, file_policy, false)?;
     crate::workspace_sandbox::assert_prevalidated(&resolved, prevalidated)?;
     crate::file_upload::run(input, raw_path, &resolved, targets, caller_agent_id).await
+}
+
+/// `file_download`: fetch one presigned S3 object into the workspace.
+///
+/// Path handling is `file_write`'s, unchanged: same resolver with the write
+/// floor, same write tier, same pre-pass and prevalidation. Everything past
+/// the path lives in [`crate::file_download::run`].
+async fn tool_file_download(
+    input: &serde_json::Value,
+    workspace_root: Option<&Path>,
+    file_policy: Option<&openfang_types::config::FilePolicy>,
+    prevalidated: Option<&Path>,
+    caller_agent_id: Option<&str>,
+) -> Result<String, String> {
+    let raw_path = input["path"].as_str().ok_or("Missing 'path' parameter")?;
+    // Fail closed: without a workspace the resolver's legacy branch would not
+    // clamp the destination.
+    if workspace_root.is_none() {
+        return Err(
+            "file_download needs a workspace to write into, and this call has none. \
+             Nothing was fetched."
+                .to_string(),
+        );
+    }
+    let resolved = resolve_file_path(raw_path, workspace_root, file_policy, true)?;
+    crate::workspace_sandbox::assert_prevalidated(&resolved, prevalidated)?;
+    crate::file_download::run(input, raw_path, &resolved, caller_agent_id).await
 }
 
 /// `video_digest`: the input path is `file_read`'s, unchanged (same resolver,

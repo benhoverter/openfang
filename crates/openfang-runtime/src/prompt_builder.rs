@@ -1061,7 +1061,7 @@ const OPERATIONAL_GUIDELINES: &str = "\
 pub fn tool_category(name: &str) -> &'static str {
     match name {
         "file_read" | "file_write" | "file_list" | "file_grep" | "image_read" | "file_upload"
-        | "file_delete" | "file_move" | "file_copy" | "file_search" => "Files",
+        | "file_download" | "file_delete" | "file_move" | "file_copy" | "file_search" => "Files",
 
         "web_search" | "web_fetch" => "Web",
 
@@ -1111,6 +1111,7 @@ pub fn tool_hint(name: &str) -> &'static str {
         "file_upload" => {
             "upload a workspace file to an operator-allowed URL (e.g. a presigned upload URL)"
         }
+        "file_download" => "download a presigned S3 URL into the workspace",
         "file_delete" => "delete a file",
         "file_move" => "move or rename a file",
         "file_copy" => "copy a file",

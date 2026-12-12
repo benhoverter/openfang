@@ -360,6 +360,7 @@ pub const RESERVED_BUILTIN_NAMES: &[&str] = &[
     "file_grep",
     "image_read",
     "file_upload",
+    "file_download",
     "video_digest",
     "file_write",
     "create_directory",

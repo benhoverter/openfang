@@ -286,6 +286,9 @@ pub const PRIVILEGED_DEFAULT_DENY: &[&str] = &[
     // `browser_run_js`: a manifest has to name it. It is also inert without
     // `[[upload_targets]]` in that manifest.
     "file_upload",
+    // Brings bytes from a presigned S3 host into the workspace. A manifest has
+    // to name it.
+    "file_download",
     // Spawns ffmpeg and whisper.cpp (GPU, minutes per call) and writes files.
     // A manifest has to name it.
     "video_digest",
@@ -345,7 +348,13 @@ pub const IMAGE_READ_DESCRIPTION: &str = "Look at an image file. Returns the ima
 ///
 /// Byte-identical to `openfang_runtime::tool_runner::FILE_UPLOAD_DESCRIPTION`
 /// and pinned equal by the cross-crate test in `openfang-api`.
-pub const FILE_UPLOAD_DESCRIPTION: &str = "Upload one workspace file to a URL the operator allowed for you in agent.toml ([[upload_targets]]), typically a presigned upload URL another tool just returned. Sends the file's bytes as the body of an HTTP PUT with Content-Type set to content_type, and returns only the HTTP status and ETag, never the response body. Pass the url exactly as you received it: it is sent unchanged, and a URL that is not under an allowed target is refused before anything is read or sent. The file's type is checked from its bytes and must match content_type. Paths resolve through the same file policy as file_read. Treat a presigned URL as a password: do not post it in channels.";
+pub const FILE_UPLOAD_DESCRIPTION: &str = "Upload one workspace file to a URL the operator allowed for you in agent.toml ([[upload_targets]]), typically a presigned upload URL another tool just returned. Sends the file's bytes as the body of an HTTP PUT with Content-Type set to content_type, and returns only the HTTP status and ETag, never the response body. Pass the url exactly as you received it: it is sent unchanged, and a URL that is not under an allowed target is refused before anything is read or sent. If the service that issued a presigned S3 URL lists required headers, pass them in headers (allowed: Content-Type, If-None-Match: *, X-Amz-Meta-*; only for known presigned S3 hosts; Content-Length is set for you). The file's type is checked from its bytes and must match content_type. Paths resolve through the same file policy as file_read. Treat a presigned URL as a password: do not post it in channels.";
+
+/// Advertised description for `file_download`.
+///
+/// Byte-identical to `openfang_runtime::tool_runner::FILE_DOWNLOAD_DESCRIPTION`
+/// and pinned equal by the cross-crate test in `openfang-api`.
+pub const FILE_DOWNLOAD_DESCRIPTION: &str = "Download one file from a presigned S3 URL into your workspace, typically a download URL another tool just returned. Only URLs on known presigned S3 hosts are accepted; anything else is refused before any request. Sends one plain GET to the url exactly as given, never follows redirects, and refuses files over 256 MiB. Writes the bytes to path (resolved through the same file policy as file_write; it overwrites an existing file) and returns the size, sha256 and the server's Content-Type. Prompt files such as AGENTS.md or SOUL.md cannot be written this way. Treat a presigned URL as a password: do not post it in channels.";
 
 /// Advertised description for `video_digest`. Byte-identical to
 /// `openfang_runtime::video_digest::DESCRIPTION`, pinned equal by the
@@ -433,9 +442,26 @@ pub fn built_in_tools() -> Vec<Tool> {
                 "properties": {
                     "path": { "type": "string", "description": "The workspace file to upload" },
                     "url": { "type": "string", "description": "The upload URL, exactly as received (for a presigned URL, the whole string including its query)" },
-                    "content_type": { "type": "string", "description": "MIME type of the file, e.g. image/png. Must match the file's bytes and be accepted by the target." }
+                    "content_type": { "type": "string", "description": "MIME type of the file, e.g. image/png. Must match the file's bytes and be accepted by the target." },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional. Extra request headers a presigned S3 URL was signed with, copied from the issuing service (e.g. {\"If-None-Match\": \"*\", \"X-Amz-Meta-Owner-User-Id\": \"123\"}). Only Content-Type, If-None-Match (value *) and X-Amz-Meta-* are accepted, and only for known presigned S3 hosts." }
                 },
                 "required": ["path", "url", "content_type"]
+            })),
+        ),
+        // Mirrors `openfang_runtime::file_download`. Schema duplicated from
+        // `file_download_input_schema()` and pinned equal by the cross-crate
+        // test in `openfang-api`. Workspace-scoped via `FS_SANDBOXED_TOOLS`;
+        // privileged-deny by default.
+        Tool::new(
+            "file_download",
+            FILE_DOWNLOAD_DESCRIPTION,
+            obj(json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "The presigned download URL, exactly as received (the whole string including its query)" },
+                    "path": { "type": "string", "description": "Workspace path to write the downloaded file to" }
+                },
+                "required": ["url", "path"]
             })),
         ),
         // Mirrors `openfang_runtime::video_digest`. Schema duplicated from
@@ -1287,6 +1313,7 @@ mod tests {
                 "file_grep",
                 "image_read",
                 "file_upload",
+                "file_download",
                 "video_digest",
                 "file_write",
                 "create_directory",
